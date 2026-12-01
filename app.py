@@ -253,13 +253,13 @@ def recency_weighted_average(articles, value_key="polarity", now=None):
 
 if "article_buffer" not in st.session_state:
     st.session_state.article_buffer = []
-if st.session_state.get("session_schema") != 10:
+if st.session_state.get("session_schema") != 11:
     st.session_state.article_buffer = []
     st.session_state.seen_headline_titles = set()
     st.session_state.sentiment_history = load_history(
         st.session_state.get("active_ticker", "AAPL"), history_source_key("LIVE")
     )
-    st.session_state.session_schema = 10
+    st.session_state.session_schema = 11
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
@@ -583,6 +583,7 @@ def fetch_article_finance_summary(url, headline=""):
 def put_finance_in_simple_words(text):
     """Replace common market jargon while preserving the article's figures and claims."""
     replacements = [
+        (r"That framework gives Taiwan exemptions within agreed quotas and a nonstacked rate of no more than ([\d.]+%) outside those quotas", r"Under the deal, Taiwan's chip exports are exempt up to agreed limits; shipments above them face tariffs capped at \1, with no extra tariffs added"),
         (r", lagging a rising S&P 500 as investors assessed the stock[’']s position above its 50-day average", ", while the S&P 500 rose and Apple stayed above its 50-day average"),
         (r"\b50-day average\b", "average share price over the last 50 trading days"),
         (r"\bresilience\b", "ability to hold its value"),
@@ -728,6 +729,15 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
         summary, summary_kind = summarize_feed_description(item.get("description", ""), item["headline"], item["publisher"])
         article_finance = article_summaries.get(item["headline"], "")
         if article_finance:
+            # Some extractors include a repeated page title as the first clause.
+            # Drop that duplicate so the card starts with the article's facts.
+            article_finance = re.sub(
+                rf"^\s*{re.escape(item['headline'])}\s*[:—–-]?\s*",
+                "",
+                article_finance,
+                count=1,
+                flags=re.IGNORECASE,
+            )
             summary = put_finance_in_simple_words(article_finance)
             summary_kind = "Article finance summary"
         elif summary_kind == "Article summary":
