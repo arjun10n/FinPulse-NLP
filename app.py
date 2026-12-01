@@ -253,13 +253,13 @@ def recency_weighted_average(articles, value_key="polarity", now=None):
 
 if "article_buffer" not in st.session_state:
     st.session_state.article_buffer = []
-if st.session_state.get("session_schema") != 9:
+if st.session_state.get("session_schema") != 10:
     st.session_state.article_buffer = []
     st.session_state.seen_headline_titles = set()
     st.session_state.sentiment_history = load_history(
         st.session_state.get("active_ticker", "AAPL"), history_source_key("LIVE")
     )
-    st.session_state.session_schema = 9
+    st.session_state.session_schema = 10
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
@@ -320,6 +320,37 @@ def generate_plain_english_summary(headline, sentiment):
             explanation = "This is an analyst rating or outlook; details explaining the firm's reasoning are unavailable."
         return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
+    technical_levels = re.search(
+        r"(?:rejection|rejected|resistance) near \$?([\d,.]+).{0,45}?\$?([\d,.]+) support(?: level)?",
+        headline, re.IGNORECASE,
+    )
+    if technical_levels:
+        resistance, support = technical_levels.groups()
+        explanation = (
+            f"The share price has struggled near ${resistance}, while traders are watching ${support} as a possible floor. "
+            "These are chart levels, not guaranteed future prices."
+        )
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
+
+    forecast_move = re.search(
+        r"(?:stock|share) (?:price )?forecast.{0,80}(?:target|to|near|at) \$?([\d,.]+)",
+        headline, re.IGNORECASE,
+    )
+    if forecast_move:
+        explanation = (
+            f"The story discusses a possible share-price level of ${forecast_move.group(1)}. "
+            "That is an estimate or chart view, not a guaranteed outcome."
+        )
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
+
+    price_snapshot = re.search(r"\b(?:stock|share) price today\b", lower_headline)
+    if price_snapshot:
+        explanation = (
+            "This is a daily share-price update. Check the live quote above for the current price; "
+            "the article text could not be retrieved to confirm the reported move or its reason."
+        )
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
+
     legal_cue = re.search(r"\b(?:dispute|lawsuit|sued|suing|legal|antitrust|probe|investigation)\b", lower_headline)
     price_cue = re.search(r"\b(?:edges? lower|fell|falls|dropped|drops|slips|plunges|declines)\b", lower_headline)
     if legal_cue and price_cue:
@@ -368,7 +399,7 @@ def generate_plain_english_summary(headline, sentiment):
     ]
     explanation = next(
         (text for pattern, text in rules if re.search(pattern, headline, re.IGNORECASE)),
-        "This is a company or market update, but the available details do not show exactly what changed or why. The linked article may provide more context."
+        "The article text was unavailable, and this title does not identify a specific financial event clearly enough to explain without guessing."
     )
     return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
@@ -477,28 +508,39 @@ def fetch_article_finance_summary(url, headline=""):
             "have", "into", "more", "news", "over", "said", "says", "that", "their",
             "there", "they", "this", "today", "were", "what", "when", "which", "with",
             "company", "companies", "stock", "stocks", "share", "shares", "market",
+            "fell", "fall", "falls", "rose", "rises", "rising", "dropped", "drops",
+            "slipped", "slides", "slid", "down", "lower", "higher", "up", "trading",
+            "price", "prices", "forecast", "outlook", "update", "today",
         }
         headline_terms = {
             word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9]+", headline)
             if len(word) > 3 and word.lower() not in stop_words
         }
         sentences = []
-        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])|\n+", article_text):
-            sentence = re.sub(r"\s+", " ", sentence).strip(" \t\r\n•-–")
-            if not 65 <= len(sentence) <= 360:
+        # Keep finance details only from paragraphs that mention a meaningful
+        # entity/topic in the title. This prevents an unrelated finance paragraph
+        # elsewhere on the publisher page from being presented as this story's summary.
+        for paragraph in re.split(r"\n\s*\n|\n+", article_text):
+            paragraph_sentences = [
+                re.sub(r"\s+", " ", part).strip(" \t\r\n•-–")
+                for part in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])", paragraph)
+            ]
+            paragraph_sentences = [part for part in paragraph_sentences if part]
+            paragraph_terms = {
+                word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9]+", paragraph)
+            }
+            if headline_terms and not (headline_terms & paragraph_terms):
                 continue
-            finance_hits = len(FINANCE_TERMS.findall(sentence))
-            if not finance_hits:
-                continue
-            sentence_terms = {word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9]+", sentence)}
-            headline_overlap = len(headline_terms & sentence_terms)
-            if headline_terms and headline_overlap == 0 and finance_hits < 2:
-                continue
-            quote_labels = re.findall(r"\b(?:previous close|day.s range|52 week range|average volume|market cap|bid|ask)\b", sentence, re.I)
-            if len(quote_labels) >= 2:
-                continue
-            if sentence.lower() not in {existing.lower() for existing in sentences}:
-                sentences.append(sentence)
+            for sentence in paragraph_sentences:
+                if not 65 <= len(sentence) <= 360:
+                    continue
+                if not FINANCE_TERMS.search(sentence):
+                    continue
+                quote_labels = re.findall(r"\b(?:previous close|day.s range|52 week range|average volume|market cap|bid|ask)\b", sentence, re.I)
+                if len(quote_labels) >= 2:
+                    continue
+                if sentence.lower() not in {existing.lower() for existing in sentences}:
+                    sentences.append(sentence)
         # Start with the article's financial lead, then add a quantified benchmark
         # comparison when the article provides one (for example, stock vs. S&P 500).
         lead_index = next(
