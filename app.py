@@ -34,6 +34,7 @@ from storage import load_history, save_snapshot
 from evaluation import classification_metrics, load_evaluation_examples
 
 IST = ZoneInfo("Asia/Kolkata")
+NEWS_WINDOW_HOURS = 12
 ARTICLE_FETCH_CONFIG = deepcopy(TRAFILATURA_DEFAULT_CONFIG)
 ARTICLE_FETCH_CONFIG["DEFAULT"]["download_timeout"] = "8"
 ARTICLE_FETCH_CONFIG["DEFAULT"]["max_file_size"] = "1500000"
@@ -502,7 +503,10 @@ def fetch_article_finance_summary(url, headline=""):
             ),
         )
         selected = [sentence for _, sentence in ranked[:2]]
-        return " ".join(selected)
+        summary = " ".join(selected)
+        if len(summary) > 420:
+            summary = summary[:417].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+        return summary
     except Exception:
         return ""
 
@@ -540,16 +544,19 @@ def put_finance_in_simple_words(text):
     simple = text
     for pattern, replacement in replacements:
         simple = re.sub(pattern, replacement, simple, flags=re.I)
+    if len(simple) > 420:
+        simple = simple[:417].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
     return simple
 
 # ----------------- RSS INGESTION & STRICT CHRONOLOGICAL BUFFER -----------------
 def fetch_live_articles(ticker):
-    """Return parsed RSS headlines and a status that separates outages from empty results."""
+    """Return parsed RSS headlines limited to a rolling 12-hour window."""
     query = quote_plus(f"{ticker} stock")
-    rss_url = f"https://news.google.com/rss/search?q={query}+when:3d&hl=en-US&gl=US&ceid=US:en"
+    rss_url = f"https://news.google.com/rss/search?q={query}+when:{NEWS_WINDOW_HOURS}h&hl=en-US&gl=US&ceid=US:en"
     headers = {"User-Agent": "FinPulse/1.0 (educational NLP project)"}
     records = []
     now_epoch = time.time()
+    cutoff_epoch = now_epoch - NEWS_WINDOW_HOURS * 60 * 60
     try:
         req = urllib.request.Request(rss_url, headers=headers)
         with urllib.request.urlopen(req, timeout=6) as response:
@@ -563,6 +570,8 @@ def fetch_live_articles(ticker):
             else:
                 headline, publisher = raw_title, "Financial Wire"
             article_epoch = calendar.timegm(entry.published_parsed) if entry.get("published_parsed") else now_epoch
+            if article_epoch < cutoff_epoch:
+                continue
             records.append({
                 "headline": headline, "publisher": publisher,
                 "description": entry.get("summary", ""),
@@ -691,17 +700,19 @@ def format_time_ago(epoch_time):
     diff = int(time.time() - epoch_time)
     if diff < 0:
         diff = 0
+    published_ist = datetime.fromtimestamp(epoch_time, IST).strftime("%H:%M IST")
     if diff < 60:
-        return "Just now"
+        age_label = "Just now"
     elif diff < 3600:
         mins = diff // 60
-        return f"{mins}m ago"
+        age_label = f"{mins}m ago"
     elif diff < 86400:
         hrs = diff // 3600
-        return f"{hrs}h ago"
+        age_label = f"{hrs}h ago"
     else:
         days = diff // 86400
-        return f"{days}d ago"
+        age_label = f"{days}d ago"
+    return f"{published_ist} · {age_label}"
 
 def fetch_live_price(ticker):
     """Use fast quote fields, then daily history; return a user-readable failure reason."""
@@ -799,7 +810,8 @@ st.markdown(
     <div style="background: rgba(15, 23, 36, 0.6); border: 1px solid rgba(212, 175, 55, 0.3); padding: 8px 16px; border-radius: 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px;">
         <span>📡 <b>{html.escape(source_mode)}:</b> <code style="color: #d4af37; background: transparent; font-weight: 700;">{html.escape(target_ticker)}</code></span>
         <span><b>LAST POLL:</b> {st.session_state.last_poll_time}</span>
-        <span><b>WINDOW:</b> {"15 SEC DEMO" if update_interval == 15 else f"{update_interval // 60} MIN"}</span>
+        <span><b>NEWS WINDOW:</b> LAST {NEWS_WINDOW_HOURS}H (IST)</span>
+        <span><b>POLL:</b> {"15 SEC DEMO" if update_interval == 15 else f"{update_interval // 60} MIN"}</span>
         <span><b>QUEUE:</b> {len(st.session_state.article_buffer)}/10</span>
     </div>
     """),
@@ -973,7 +985,6 @@ for idx, item in enumerate(st.session_state.article_buffer):
             </div>
             <div class="{summary_class}">
                 <b>In simple words:</b> {html.escape(item.get('summary', 'Summary unavailable'))}<br>
-                <span>FinBERT sentiment: <b>{display_sentiment(item['sentiment'])}</b></span>
             </div>
             <div style="display: flex; justify-content: flex-end;">
                 {f"<a href='{item['link']}' target='_blank'>READ FULL ARTICLE: {item['publisher']} ↗</a>" if item['link'] else "<span>DEMO SAMPLE • NOT LIVE NEWS</span>"}
