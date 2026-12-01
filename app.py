@@ -9,25 +9,34 @@ import time
 import html
 import calendar
 import csv
-import json
+from copy import deepcopy
 import math
 import re
 import textwrap
-from html.parser import HTMLParser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urlparse, quote_plus, urlencode
+from urllib.parse import urlparse, quote_plus
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import streamlit as st
 import plotly.graph_objects as go
 from streamlit_autorefresh import st_autorefresh
 import yfinance as yf
 import feedparser
 import urllib.request
+from googlenewsdecoder import gnewsdecoder
+from trafilatura import extract as extract_article_text
+from trafilatura import fetch_url as fetch_article_page
+from trafilatura.settings import DEFAULT_CONFIG as TRAFILATURA_DEFAULT_CONFIG
 
 from nlp_engine import FinancialNLPEngine
 from storage import load_history, save_snapshot
 from evaluation import classification_metrics, load_evaluation_examples
+
+IST = ZoneInfo("Asia/Kolkata")
+ARTICLE_FETCH_CONFIG = deepcopy(TRAFILATURA_DEFAULT_CONFIG)
+ARTICLE_FETCH_CONFIG["DEFAULT"]["download_timeout"] = "8"
+ARTICLE_FETCH_CONFIG["DEFAULT"]["max_file_size"] = "1500000"
 
 st.set_page_config(
     page_title="FinPulse | Market Sentiment Radar",
@@ -253,7 +262,7 @@ if st.session_state.get("session_schema") != 8:
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
-    st.session_state.last_poll_time = datetime.now().strftime("%H:%M:%S")
+    st.session_state.last_poll_time = datetime.now(IST).strftime("%H:%M:%S IST")
 if "active_ticker" not in st.session_state:
     st.session_state.active_ticker = "AAPL"
 if "last_refresh_epoch" not in st.session_state:
@@ -271,7 +280,7 @@ if "last_feed_attempt" not in st.session_state:
 
 # ----------------- PLAIN ENGLISH TRANSLATOR -----------------
 def generate_plain_english_summary(headline, sentiment):
-    """Translate common financial headline patterns into a short plain-English takeaway."""
+    """Explain common financial headline patterns without repeating the full title."""
     # Options-chain headlines often look like news but are only raw contract symbols.
     # Translate the contract details rather than repeating the opaque ticker string.
     option = re.search(
@@ -291,6 +300,32 @@ def generate_plain_english_summary(headline, sentiment):
         )
         return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
+    lower_headline = (headline or "").lower()
+    if re.search(r"\b(?:rating|outlook|view)\b", lower_headline):
+        if re.search(r"\b(?:reiterated|maintained|unchanged|reaffirmed)\b", lower_headline):
+            explanation = "The analyst firm repeated its previous rating or view on the stock. The headline does not say that the rating changed."
+        elif re.search(r"\b(?:downgraded|downgrade|lowered its rating)\b", lower_headline):
+            explanation = "The analyst firm lowered its rating on the stock. This is the firm's opinion, not a guarantee of how the share price will move."
+        elif re.search(r"\b(?:upgraded|upgrade|raised its rating)\b", lower_headline):
+            explanation = "The analyst firm raised its rating on the stock. This is the firm's opinion, not a guarantee of future performance."
+        else:
+            explanation = "The headline reports an analyst rating or outlook, but does not give enough detail to explain the firm's reasoning."
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
+
+    legal_cue = re.search(r"\b(?:dispute|lawsuit|sued|suing|legal|antitrust|probe|investigation)\b", lower_headline)
+    price_cue = re.search(r"\b(?:edges? lower|fell|falls|dropped|drops|slips|plunges|declines)\b", lower_headline)
+    if legal_cue and price_cue:
+        explanation = "The headline says shares moved lower and mentions a legal dispute. It does not establish that the dispute caused the price move or determine the legal outcome."
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
+    if legal_cue:
+        explanation = "The headline reports a legal or regulatory dispute. It does not establish that the claims are proven or say what the final financial effect will be."
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
+
+    dip = re.search(r"\b(\d+(?:\.\d+)?)\s*%\s+(?:off|below)\s+(?:its\s+)?(?:recent\s+)?high\b", lower_headline)
+    if dip and re.search(r"\bbuy the dip\b", lower_headline):
+        explanation = f"The headline says the stock is about {dip.group(1)}% below a recent high, and the writer thinks the lower price may be a buying opportunity. That is the writer's opinion, not a promise of recovery."
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
+
     rules = [
         (r"unusually high.{0,50}call options?.{0,30}(?:buying|bought)", "More traders than usual are buying call options, which can gain value if the share price rises."),
         (r"short(?:ing|s|ed)\b", "An investor is betting that the stock or market will fall."),
@@ -300,7 +335,7 @@ def generate_plain_english_summary(headline, sentiment):
         (r"(?:boosts?|increases?|raises?) (?:its )?(?:stake|position|holding)|(?:stake|position|holding).{0,25}(?:increased|raised)", "An investor increased its holding, which usually means it bought more shares."),
         (r"(?:shares?|stock) (?:purchased|bought|acquired) by|(?:bought|purchased) shares?", "An investor bought shares in the company."),
         (r"(?:shares?|stock) sold by", "An investor sold shares in the company."),
-        (r"(?:stock|share) price down|shares? (?:fell|dropped|declined)", "The headline reports that the share price fell."),
+        (r"(?:stock|share) price down|shares? (?:fell|dropped|declined)|(?:stock|shares?) edges? lower", "The headline reports that the share price moved lower; it does not explain the full cause."),
         (r"\b(?:nifty|sensex|index|shares?|stocks?).{0,45}\b(?:falls?|fell|drops?|dropped|declines?|slid|slides)\b", "The headline says the named stock market or shares fell."),
         (r"\b(?:nifty|sensex|index|shares?|stocks?).{0,45}\b(?:jumps?|jumped|surges?|surged|rallies|rallied|soars?|soared)\b", "The headline says the named stock market or shares rose."),
         (r"(?:raises?|raised).{0,35}(?:guidance|forecast|outlook)", "The company raised its forecast for future results."),
@@ -312,6 +347,7 @@ def generate_plain_english_summary(headline, sentiment):
         (r"(?:antitrust|investigation|regulator|regulatory probe)", "The company is facing regulatory scrutiny; this does not by itself mean it has been found at fault."),
         (r"(?:acquire[sd]?|acquisition|merger|buyout)", "The headline describes a deal in which one company may buy or combine with another."),
         (r"(?:layoffs?|job cuts?|restructur(?:e|ing))", "The company is reducing jobs or reorganizing its operations."),
+        (r"(?:partnership|partners with).{0,60}\b(?:ai|artificial intelligence|technology|product)\b|\b(?:ai|artificial intelligence)\b.{0,60}partnership", "The headline reports a business partnership involving AI or technology, but does not give enough detail about the deal terms or financial impact."),
         (r"(?:launch(?:es|ed)?|unveil(?:s|ed)?).{0,50}(?:product|chip|model|device|service)", "The company introduced or announced a product or technology."),
         (r"(?:allots?|allotted).{0,50}shares?.{0,40}(?:esop|employee stock)", "The company is giving shares to employees through its employee stock plan."),
         (r"(?:office|registered office).{0,40}(?:address change|changes address|new address)", "The company has changed the address of one of its offices."),
@@ -324,7 +360,7 @@ def generate_plain_english_summary(headline, sentiment):
     ]
     explanation = next(
         (text for pattern, text in rules if re.search(pattern, headline, re.IGNORECASE)),
-        f"This headline is about {simplify_headline_fallback(headline)}. The headline alone does not give enough detail to confirm the full story."
+        "The headline reports a company or market update, but does not give enough detail to explain exactly what changed or why. The linked article may provide more context."
     )
     return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
@@ -379,37 +415,6 @@ def summarize_feed_description(description, headline, publisher=""):
     return takeaway, "Headline takeaway"
 
 
-class ArticleFinanceParser(HTMLParser):
-    """Collect article descriptions and paragraph text without running page scripts."""
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.descriptions = []
-        self.paragraphs = []
-        self.in_paragraph = False
-        self.paragraph_parts = []
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag.lower() == "meta":
-            key = (attrs.get("name") or attrs.get("property") or "").lower()
-            if key in {"description", "og:description", "twitter:description"} and attrs.get("content"):
-                self.descriptions.append(attrs["content"])
-        elif tag.lower() == "p":
-            self.in_paragraph = True
-            self.paragraph_parts = []
-
-    def handle_data(self, data):
-        if self.in_paragraph:
-            self.paragraph_parts.append(data)
-
-    def handle_endtag(self, tag):
-        if tag.lower() == "p" and self.in_paragraph:
-            paragraph = re.sub(r"\s+", " ", " ".join(self.paragraph_parts)).strip()
-            if len(paragraph) >= 70:
-                self.paragraphs.append(paragraph)
-            self.in_paragraph = False
-
-
 FINANCE_TERMS = re.compile(
     r"\b(stock|share|market|revenue|sales|profit|earnings|income|loss|debt|cash|"
     r"dividend|investor|analyst|forecast|guidance|price|valuation|margin|growth|"
@@ -418,84 +423,82 @@ FINANCE_TERMS = re.compile(
 
 
 def resolve_google_news_article(url):
-    """Resolve a Google News token or pass through a direct HTTPS publisher link."""
+    """Resolve current Google News RSS URLs with the maintained decoder package."""
     parsed = urlparse(url or "")
-    if parsed.scheme != "https":
+    if parsed.scheme != "https" or not parsed.hostname:
         return ""
-    if parsed.hostname != "news.google.com":
+    if parsed.hostname.lower() != "news.google.com":
         return url
-    article_id = parsed.path.rsplit("/", 1)[-1]
-    if not article_id or "/articles/" not in parsed.path:
-        return ""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Cookie": "CONSENT=PENDING+987",
-    }
     try:
-        request = urllib.request.Request(f"https://news.google.com/rss/articles/{article_id}", headers=headers)
-        with urllib.request.urlopen(request, timeout=4) as response:
-            page = response.read(1_500_000).decode("utf-8", errors="replace")
-        signature = re.search(r'data-n-a-sg="([^"]+)"', page)
-        timestamp = re.search(r'data-n-a-ts="([^"]+)"', page)
-        if not signature or not timestamp:
-            return ""
-        inner = json.dumps([
-            "garturlreq",
-            [["X", "X", ["X", "X"], None, None, 1, 1, "US:en", None, 1, None, None, None, None, None, 0, 1],
-             "X", "X", 1, [1, 1, 1], 1, 1, None, 0, 0, None, 0],
-            article_id, int(timestamp.group(1)), signature.group(1)
-        ], separators=(",", ":"))
-        body = urlencode({"f.req": json.dumps([[ ["Fbv4je", inner] ]], separators=(",", ":"))}).encode()
-        post_headers = {
-            **headers,
-            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "Origin": "https://news.google.com",
-            "Referer": "https://news.google.com/",
-            "X-Same-Domain": "1",
-        }
-        request = urllib.request.Request(
-            "https://news.google.com/_/DotsSplashUi/data/batchexecute",
-            data=body, headers=post_headers, method="POST"
-        )
-        with urllib.request.urlopen(request, timeout=4) as response:
-            payload_text = response.read(1_000_000).decode("utf-8", errors="replace")
-        payload = json.loads(payload_text.split("\n\n", 1)[1])
-        frame = next(row for row in payload if row and row[0] == "wrb.fr" and row[2])
-        publisher_url = json.loads(frame[2])[1]
+        result = gnewsdecoder(url, timeout=10)
+        publisher_url = result.get("decoded_url", "") if result.get("success") else ""
         publisher = urlparse(publisher_url)
-        return publisher_url if publisher.scheme == "https" and publisher.hostname else ""
+        if publisher.scheme == "https" and publisher.hostname:
+            return publisher_url
     except Exception:
-        return ""
+        pass
+    return ""
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_article_finance_summary(url):
-    """Resolve a news link, then extract up to two finance-focused article sentences."""
+def fetch_article_finance_summary(url, headline=""):
+    """Decode a news link and extract up to two relevant finance sentences from its article."""
     url = resolve_google_news_article(url)
     if not url:
         return ""
     parsed = urlparse(url)
-    if parsed.scheme != "https":
+    if parsed.scheme != "https" or not parsed.hostname:
         return ""
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 FinPulse educational news reader"})
-        with urllib.request.urlopen(request, timeout=5) as response:
-            content_type = response.headers.get("Content-Type", "")
-            if "html" not in content_type.lower():
-                return ""
-            page = response.read(1_500_000).decode("utf-8", errors="replace")
-        parser = ArticleFinanceParser()
-        parser.feed(page)
-        source_lines = parser.descriptions + parser.paragraphs
+        page = fetch_article_page(url, config=ARTICLE_FETCH_CONFIG)
+        if not page:
+            return ""
+        article_text = extract_article_text(
+            page,
+            url=url,
+            include_comments=False,
+            include_tables=False,
+            favor_precision=True,
+        )
+        if not article_text:
+            return ""
+
+        stop_words = {
+            "about", "after", "ahead", "also", "and", "are", "been", "before", "from",
+            "have", "into", "more", "news", "over", "said", "says", "that", "their",
+            "there", "they", "this", "today", "were", "what", "when", "which", "with",
+            "company", "companies", "stock", "stocks", "share", "shares", "market",
+        }
+        headline_terms = {
+            word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9]+", headline)
+            if len(word) > 3 and word.lower() not in stop_words
+        }
         sentences = []
-        for line in source_lines:
-            for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])", line):
-                sentence = re.sub(r"\s+", " ", sentence).strip()
-                if 55 <= len(sentence) <= 440 and FINANCE_TERMS.search(sentence):
-                    if sentence.lower() not in {existing.lower() for existing in sentences}:
-                        sentences.append(sentence)
-        ranked = sorted(enumerate(sentences), key=lambda pair: (-len(FINANCE_TERMS.findall(pair[1])), pair[0]))
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", article_text):
+            sentence = re.sub(r"\s+", " ", sentence).strip(" \t\r\n•-–")
+            if not 65 <= len(sentence) <= 360:
+                continue
+            finance_hits = len(FINANCE_TERMS.findall(sentence))
+            if not finance_hits:
+                continue
+            sentence_terms = {word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9]+", sentence)}
+            headline_overlap = len(headline_terms & sentence_terms)
+            if headline_terms and headline_overlap == 0 and finance_hits < 2:
+                continue
+            quote_labels = re.findall(r"\b(?:previous close|day.s range|52 week range|average volume|market cap|bid|ask)\b", sentence, re.I)
+            if len(quote_labels) >= 2:
+                continue
+            if sentence.lower() not in {existing.lower() for existing in sentences}:
+                sentences.append(sentence)
+        # Prefer narrative financial sentences; preserve article order on ties.
+        ranked = sorted(
+            enumerate(sentences),
+            key=lambda pair: (
+                -(3 * len(headline_terms & {word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9]+", pair[1])})
+                  + len(FINANCE_TERMS.findall(pair[1]))),
+                pair[0],
+            ),
+        )
         selected = [sentence for _, sentence in ranked[:2]]
         return " ".join(selected)
     except Exception:
@@ -624,7 +627,10 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
     article_summaries = {}
     if candidates:
         with ThreadPoolExecutor(max_workers=5) as pool:
-            futures = {article["headline"]: pool.submit(fetch_article_finance_summary, article["link"]) for article in candidates}
+            futures = {
+                article["headline"]: pool.submit(fetch_article_finance_summary, article["link"], article["headline"])
+                for article in candidates
+            }
             for headline, future in futures.items():
                 article_summaries[headline] = future.result()
 
@@ -644,6 +650,8 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
         if article_finance:
             summary = put_finance_in_simple_words(article_finance)
             summary_kind = "Article finance summary"
+        elif summary_kind == "Article summary":
+            summary = put_finance_in_simple_words(summary)
         parsed_link = urlparse(item["link"]) if item["link"] else None
         safe_link = item["link"] if parsed_link and parsed_link.scheme in {"http", "https"} else ""
         st.session_state.article_buffer.append({
@@ -668,7 +676,7 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
 
     st.session_state.article_buffer.sort(key=lambda article: article["discovered_epoch"], reverse=True)
     st.session_state.article_buffer = st.session_state.article_buffer[:max_items]
-    st.session_state.last_poll_time = datetime.now().strftime("%H:%M:%S")
+    st.session_state.last_poll_time = datetime.now(IST).strftime("%H:%M:%S IST")
     st.session_state.last_feed_attempt = st.session_state.last_poll_time
     if source_mode == "Live RSS" and incoming:
         status += f"; {new_count} new after session deduplication"
@@ -881,7 +889,7 @@ with col_verdict:
             </div>
             <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #cbd5e1;">
                 Recency-weighted Net Polarity: <b style="color: #d4af37;">{avg_polarity:+.3f}</b>
-                <span style="display:block; margin-top:5px; color:#94a3b8;">Weight halves every {DECAY_HALF_LIFE_HOURS}h: w = 2<sup>−age-hours/{DECAY_HALF_LIFE_HOURS}</sup>; score = Σ(wᵢ × polarityᵢ) / Σwᵢ.</span>
+                <span style="display:block; margin-top:5px; color:#94a3b8;">Newer headlines count more. Each headline's influence halves every {DECAY_HALF_LIFE_HOURS} hours.</span>
             </div>
         </div>
         """),

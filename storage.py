@@ -2,8 +2,18 @@
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 DB_PATH = Path(__file__).parent / "data" / "finpulse_history.sqlite3"
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _display_time_ist(timestamp):
+    """Keep timestamps stored in UTC and format chart labels in Indian Standard Time."""
+    parsed = datetime.fromisoformat(timestamp)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(IST).strftime("%d %b %H:%M:%S IST")
 
 
 def _connect():
@@ -33,4 +43,4 @@ def save_snapshot(ticker, source, polarity):
 def load_history(ticker, source, limit=120):
     with _connect() as db:
         rows = db.execute("SELECT timestamp, polarity FROM sentiment_snapshots WHERE ticker=? AND source=? ORDER BY id DESC LIMIT ?", (ticker, source, limit)).fetchall()
-    return [{"time": timestamp, "polarity": polarity} for timestamp, polarity in reversed(rows)]
+    return [{"time": _display_time_ist(timestamp), "polarity": polarity} for timestamp, polarity in reversed(rows)]

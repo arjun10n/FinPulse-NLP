@@ -5,3 +5,5 @@ torch
 transformers
 yfinance
 feedparser
+googlenewsdecoder==0.2.2
+trafilatura==2.4.0
