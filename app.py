@@ -418,7 +418,9 @@ def summarize_feed_description(description, headline, publisher=""):
 FINANCE_TERMS = re.compile(
     r"\b(stock|share|market|revenue|sales|profit|earnings|income|loss|debt|cash|"
     r"dividend|investor|analyst|forecast|guidance|price|valuation|margin|growth|"
-    r"quarter|financial|billion|million|percent|\d+%|\$|Rs\.?|₹)\b", re.I
+    r"quarter|financial|billion|million|percent|\d+%|\$|Rs\.?|₹|lawsuit|legal|"
+    r"claim|court|settlement|regulatory|insider|options?|trade secrets?|patent|"
+    r"acquisition|merger|contract|rating|target|forecast|outlook)\b", re.I
 )
 
 
@@ -610,17 +612,14 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
         incoming, status = fetch_live_articles(ticker)
         source_key = "LIVE"
 
-    # Only fetch article pages for new cards that have no useful RSS summary.
-    # Keep a small worker pool so a slow publisher cannot stall the whole feed.
+    # Prefer publisher article text whenever a new linked headline is available.
+    # A bounded worker pool keeps inaccessible or slow publishers from serializing the feed.
     candidates = []
     for article in incoming:
         dedupe_key = f"{source_key}:{article['headline']}"
         if dedupe_key in st.session_state.seen_headline_titles:
             continue
-        _, summary_kind = summarize_feed_description(
-            article.get("description", ""), article["headline"], article["publisher"]
-        )
-        if summary_kind == "Headline takeaway" and article.get("link"):
+        if article.get("link"):
             candidates.append(article)
         if len(candidates) >= max_items:
             break
@@ -973,7 +972,7 @@ for idx, item in enumerate(st.session_state.article_buffer):
                 </div>
             </div>
             <div class="{summary_class}">
-                <b>In simple words{ ' (from article)' if item.get('summary_kind') in {'Article summary', 'Article finance summary'} else ' (headline only)' }:</b> {html.escape(item.get('summary', 'Summary unavailable'))}<br>
+                <b>In simple words:</b> {html.escape(item.get('summary', 'Summary unavailable'))}<br>
                 <span>FinBERT sentiment: <b>{display_sentiment(item['sentiment'])}</b></span>
             </div>
             <div style="display: flex; justify-content: flex-end;">
