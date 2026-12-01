@@ -4,3 +4,11 @@ __pycache__/
 *.pyc
 .env
 .DS_Store
+.cache/
+work/
+data/finpulse_history.sqlite3*
+outputs/
+FinPulse_Project_Report.*
+PROJECT_REPORT.md
+FinPulse_Viva*.pdf
+*.pptx

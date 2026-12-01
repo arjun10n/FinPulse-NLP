@@ -1,20 +1,33 @@
 """
 app.py
-FinPulse: Real-Time Financial Sentiment Radar & Investment Safety Advisor.
-High-contrast dark-gold visual grading with standard Bullish/Bearish terminology,
-micro-batch continuous polling, and a strictly ordered FIFO 10-article buffer.
+FinPulse: Financial News Sentiment and Event Tracker.
+High-contrast dark-gold visual grading with clear positive/negative sentiment terminology,
+micro-batch polling and a chronological ten-article feed.
 """
 
 import time
+import html
+import calendar
+import csv
+import json
+import math
+import re
+import textwrap
+from html.parser import HTMLParser
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlparse, quote_plus, urlencode
 from datetime import datetime
 import streamlit as st
 import plotly.graph_objects as go
+from streamlit_autorefresh import st_autorefresh
 import yfinance as yf
 import feedparser
 import urllib.request
-import ssl
 
 from nlp_engine import FinancialNLPEngine
+from storage import load_history, save_snapshot
+from evaluation import classification_metrics, load_evaluation_examples
 
 st.set_page_config(
     page_title="FinPulse | Market Sentiment Radar",
@@ -25,7 +38,7 @@ st.set_page_config(
 
 # ----------------- CUSTOM DARK-GOLD CSS -----------------
 st.markdown(
-    """
+    textwrap.dedent("""
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@700;800;900&family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap');
 
@@ -192,7 +205,7 @@ st.markdown(
         border: 1px solid #d4af37;
     }
     </style>
-    """,
+    """),
     unsafe_allow_html=True
 )
 
@@ -204,8 +217,39 @@ def load_nlp():
 nlp_engine = load_nlp()
 
 # ----------------- SESSION STATE -----------------
+DECAY_HALF_LIFE_HOURS = 6
+
+
+def history_source_key(source_key):
+    """Keep recency-weighted history separate from legacy flat-average snapshots."""
+    return f"{source_key}_DECAY_{DECAY_HALF_LIFE_HOURS}H"
+
+
+def recency_weighted_average(articles, value_key="polarity", now=None):
+    """Average a value with exponential decay: w=exp(-ln(2)*age/half-life)."""
+    if not articles:
+        return 0.0
+    now = time.time() if now is None else now
+    half_life_seconds = DECAY_HALF_LIFE_HOURS * 60 * 60
+    weighted_sum = 0.0
+    total_weight = 0.0
+    for article in articles:
+        age_seconds = max(0.0, now - float(article.get("discovered_epoch", now)))
+        weight = math.exp(-math.log(2) * age_seconds / half_life_seconds)
+        weighted_sum += float(article.get(value_key, 0.0)) * weight
+        total_weight += weight
+    return weighted_sum / total_weight if total_weight else 0.0
+
+
 if "article_buffer" not in st.session_state:
     st.session_state.article_buffer = []
+if st.session_state.get("session_schema") != 8:
+    st.session_state.article_buffer = []
+    st.session_state.seen_headline_titles = set()
+    st.session_state.sentiment_history = load_history(
+        st.session_state.get("active_ticker", "AAPL"), history_source_key("LIVE")
+    )
+    st.session_state.session_schema = 8
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
@@ -213,128 +257,428 @@ if "last_poll_time" not in st.session_state:
 if "active_ticker" not in st.session_state:
     st.session_state.active_ticker = "AAPL"
 if "last_refresh_epoch" not in st.session_state:
-    st.session_state.last_refresh_epoch = time.time()
+    st.session_state.last_refresh_epoch = 0
+if "sentiment_history" not in st.session_state:
+    st.session_state.sentiment_history = []
+if "auto_poll" not in st.session_state:
+    st.session_state.auto_poll = True
+if "active_source" not in st.session_state:
+    st.session_state.active_source = "Live RSS"
+if "feed_status" not in st.session_state:
+    st.session_state.feed_status = "Waiting for first poll"
+if "last_feed_attempt" not in st.session_state:
+    st.session_state.last_feed_attempt = "Not polled yet"
 
 # ----------------- PLAIN ENGLISH TRANSLATOR -----------------
-def generate_plain_english_summary(ticker, headline, event, sentiment):
-    h_lower = headline.lower()
+def generate_plain_english_summary(headline, sentiment):
+    """Translate common financial headline patterns into a short plain-English takeaway."""
+    # Options-chain headlines often look like news but are only raw contract symbols.
+    # Translate the contract details rather than repeating the opaque ticker string.
+    option = re.search(
+        r"\b([A-Z]{1,6})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(20\d{2})\s+\$?([\d,.]+)\s+(call|put)\b",
+        headline, re.IGNORECASE,
+    )
+    if option:
+        ticker, month, year, strike, option_type = option.groups()
+        strike = strike.replace(",", "")
+        kind = option_type.lower()
+        action = "buy shares" if kind == "call" else "sell shares"
+        explanation = (
+            f"This is an options-contract listing for {ticker}, not a report about company results. "
+            f"It shows a {kind} option expiring in {month} {year} with a ${strike} exercise price. "
+            f"A {kind} option gives its buyer the choice to {action} at that price before expiry; "
+            "the headline does not tell us whether the contract is a good investment."
+        )
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
-    if any(k in h_lower for k in ["target price", "consensus target", "price target"]):
-        if sentiment == "Bullish":
-            return f"💡 <b>In simple words:</b> Wall Street analysts raised their price target for {ticker}. Upward target revisions signal institutional trust, bringing strong <b>Bullish</b> momentum."
-        elif sentiment == "Bearish":
-            return f"💡 <b>In simple words:</b> Analysts downgraded the price target for {ticker}. Lower forecasts trigger caution among investors, inviting <b>Bearish</b> pressure."
-        return f"💡 <b>In simple words:</b> Brokerages maintained an updated consensus target for {ticker}. Market valuation remains steady with no sudden shocks."
+    rules = [
+        (r"unusually high.{0,50}call options?.{0,30}(?:buying|bought)", "More traders than usual are buying call options, which can gain value if the share price rises."),
+        (r"short(?:ing|s|ed)\b", "An investor is betting that the stock or market will fall."),
+        (r"insider.{0,45}(?:sale|sold|sell)|(?:sale|sold|sell).{0,45}insider", "A company insider sold, or plans to sell, shares."),
+        (r"(?:alleges?|claims?).{0,45}(?:stole|stolen|trade secrets?)", "One company is accusing another of taking confidential business information; the claim has not necessarily been proven."),
+        (r"(?:reduces?|reduced|cuts?) (?:its )?(?:stake|position|holding)|(?:stake|position|holding).{0,25}(?:reduced|cut)", "An investor reduced its holding, which usually means it sold some shares."),
+        (r"(?:boosts?|increases?|raises?) (?:its )?(?:stake|position|holding)|(?:stake|position|holding).{0,25}(?:increased|raised)", "An investor increased its holding, which usually means it bought more shares."),
+        (r"(?:shares?|stock) (?:purchased|bought|acquired) by|(?:bought|purchased) shares?", "An investor bought shares in the company."),
+        (r"(?:shares?|stock) sold by", "An investor sold shares in the company."),
+        (r"(?:stock|share) price down|shares? (?:fell|dropped|declined)", "The headline reports that the share price fell."),
+        (r"\b(?:nifty|sensex|index|shares?|stocks?).{0,45}\b(?:falls?|fell|drops?|dropped|declines?|slid|slides)\b", "The headline says the named stock market or shares fell."),
+        (r"\b(?:nifty|sensex|index|shares?|stocks?).{0,45}\b(?:jumps?|jumped|surges?|surged|rallies|rallied|soars?|soared)\b", "The headline says the named stock market or shares rose."),
+        (r"(?:raises?|raised).{0,35}(?:guidance|forecast|outlook)", "The company raised its forecast for future results."),
+        (r"(?:cuts?|cut).{0,30}(?:guidance|forecast|outlook|revenue|profit)", "The company lowered its forecast or expectation for results."),
+        (r"(?:revenue|sales|profit|earnings).{0,35}(?:grew|growth|rose|increased|higher|beat)", "The company reported stronger sales or financial results."),
+        (r"(?:revenue|sales|profit|earnings).{0,35}(?:fell|declined|decreased|lower|missed)", "The company reported weaker sales or financial results."),
+        (r"warns?.{0,45}(?:demand|sales|revenue|profit|loss|decline|fall)", "The company warned that demand or financial results may weaken."),
+        (r"(?:recall|recalls|recalled).{0,60}(?:vehicle|product|device|car)?", "The company is taking a product back or fixing a reported safety or quality issue."),
+        (r"(?:antitrust|investigation|regulator|regulatory probe)", "The company is facing regulatory scrutiny; this does not by itself mean it has been found at fault."),
+        (r"(?:acquire[sd]?|acquisition|merger|buyout)", "The headline describes a deal in which one company may buy or combine with another."),
+        (r"(?:layoffs?|job cuts?|restructur(?:e|ing))", "The company is reducing jobs or reorganizing its operations."),
+        (r"(?:launch(?:es|ed)?|unveil(?:s|ed)?).{0,50}(?:product|chip|model|device|service)", "The company introduced or announced a product or technology."),
+        (r"(?:allots?|allotted).{0,50}shares?.{0,40}(?:esop|employee stock)", "The company is giving shares to employees through its employee stock plan."),
+        (r"(?:office|registered office).{0,40}(?:address change|changes address|new address)", "The company has changed the address of one of its offices."),
+        (r"(?:top|best).{0,30}stocks? to buy", "The article lists shares its publisher thinks investors may want to consider; it is an opinion, not a guaranteed result."),
+        (r"share price target|price target.{0,25}(?:rs|\$|\d)", "An analyst has published a price level they think the share could reach; it is an estimate, not a promise."),
+        (r"white marubozu", "The article points to a chart pattern that usually shows strong buying during that trading period."),
+        (r"top traded by value|banks lead activity", "The article says banking shares were among the most actively traded by total value."),
+        (r"(?:unchanged|leaves? rates? unchanged)", "The headline says the figure or policy stayed the same."),
+        (r"routine.{0,40}(?:update|announcement|appointment)", "The headline describes a routine update or announcement."),
+    ]
+    explanation = next(
+        (text for pattern, text in rules if re.search(pattern, headline, re.IGNORECASE)),
+        f"This headline is about {simplify_headline_fallback(headline)}. The headline alone does not give enough detail to confirm the full story."
+    )
+    return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
-    elif any(k in h_lower for k in ["trims holdings", "cuts stake", "dumps", "sold shares", "lowers stake"]):
-        return f"💡 <b>In simple words:</b> A major institutional fund offloaded shares of {ticker}. Large sellers entering the market increase supply, creating <b>Bearish</b> pressure that can cause the stock to dip."
 
-    elif any(k in h_lower for k in ["boosts stake", "buys shares", "acquires stake", "adds holdings"]):
-        return f"💡 <b>In simple words:</b> Prominent mutual funds or institutional investors accumulated {ticker} stock. Aggressive buying creates <b>Bullish</b> support, fueling a price rise."
+def simplify_headline_fallback(headline):
+    """Clean common feed artifacts and finance shorthand in an otherwise unknown title."""
+    text = re.sub(r"\s*[|•].*$", "", headline or "")
+    text = re.sub(r"\b[A-Z]{1,6}\d{6}[CP]\d{5,8}\b", "stock option contract", text)
+    text = re.sub(r"\b(?:NYSE|NASDAQ|AMEX):", "", text, flags=re.I)
+    replacements = [
+        (r"\binteractive stock chart\b", "options listing"),
+        (r"\bstock price\b", "share price"),
+        (r"\bshares?\b", "company shares"),
+        (r"\bcall options?\b", "options to buy shares"),
+        (r"\bput options?\b", "options to sell shares"),
+        (r"\bEPS\b", "profit per share"),
+        (r"\bYoY\b", "compared with last year"),
+    ]
+    for pattern, replacement in replacements:
+        text = re.sub(pattern, replacement, text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip(" -:|")
+    return text[:240].rstrip(" .,;:") or "a financial news item"
 
-    elif any(k in h_lower for k in ["earnings", "revenue", "profit", "quarterly", "sales", "eps"]):
-        if sentiment == "Bullish":
-            return f"💡 <b>In simple words:</b> {ticker} declared strong quarterly profits. When financial results beat expectations, <b>Bullish</b> buyers step in and drive the stock <b>UP</b>."
-        elif sentiment == "Bearish":
-            return f"💡 <b>In simple words:</b> {ticker}'s quarterly profits fell short of targets. Disappointed investors selling shares creates <b>Bearish</b> momentum, pushing the stock <b>DOWN</b>."
-        return f"💡 <b>In simple words:</b> {ticker} posted quarterly earnings matching consensus. Steady operational performance keeps the trading price balanced."
 
-    elif any(k in h_lower for k in ["fine", "antitrust", "lawsuit", "probe", "sec", "regulatory"]) or event == "M&A & Regulatory":
-        return f"💡 <b>In simple words:</b> Regulators or investigative agencies issued scrutiny notices against {ticker}. Regulatory uncertainty triggers <b>Bearish</b> sentiment, making this <b>HIGH RISK</b>."
+def display_sentiment(label):
+    """Translate FinBERT's internal finance labels into reader-friendly wording."""
+    return {"Bullish": "Positive", "Bearish": "Negative"}.get(label, "Neutral")
 
-    elif any(k in h_lower for k in ["launch", "unveil", "chip", "ai", "feature", "product"]) or event == "Product & AI Innovation":
-        return f"💡 <b>In simple words:</b> {ticker} launched a flagship technology or product breakthrough. Expanding commercial demand adds long-term <b>Bullish</b> value."
 
-    elif any(k in h_lower for k in ["layoffs", "job cuts", "ceo", "cfo", "resigns", "restructure"]):
-        return f"💡 <b>In simple words:</b> {ticker} is reshuffling top leadership or cutting staff to reduce overheads. The market is waiting for operational clarity."
+def summarize_feed_description(description, headline, publisher=""):
+    """Use a publisher-provided RSS summary when it contains more than the headline."""
+    clean = html.unescape(re.sub(r"<[^>]+>", " ", description or ""))
+    clean = re.sub(r"\s+", " ", clean).strip(" \t\n\r-–|")
+    clean = re.sub(r"\b(?:Read more|Continue reading|Read the full story)\b.*$", "", clean, flags=re.I).strip()
+    headline_key = re.sub(r"\W+", " ", headline.lower()).strip()
+    clean_key = re.sub(r"\W+", " ", clean.lower()).strip()
+    publisher_key = re.sub(r"\W+", " ", publisher.lower()).strip()
+    if clean and clean_key not in {headline_key, "..."} and not clean_key.startswith(headline_key):
+        if publisher_key and clean_key.endswith(publisher_key):
+            clean = clean[: -len(publisher)].strip(" -–|:")
+        sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])", clean)
+        summary = " ".join(sentences[:2]).strip()
+        if summary and len(summary) > 420:
+            summary = summary[:417].rsplit(" ", 1)[0] + "…"
+        if summary and re.sub(r"\W+", " ", summary.lower()).strip() != headline_key:
+            return summary, "Article summary"
+    takeaway = generate_plain_english_summary(headline, "Neutral")
+    takeaway = html.unescape(re.sub(r"<[^>]+>", " ", takeaway))
+    takeaway = re.sub(r"^\s*💡\s*Headline takeaway:\s*", "", takeaway)
+    if takeaway.startswith("This headline reports:"):
+        return f"The feed did not include the full article text. {takeaway}", "Headline takeaway"
+    return takeaway, "Headline takeaway"
 
-    if sentiment == "Bullish":
-        return f"💡 <b>In simple words:</b> The news wire favors <b>Bullish</b> sentiment. Market outlook is optimistic, tilting odds toward an upward move."
-    elif sentiment == "Bearish":
-        return f"💡 <b>In simple words:</b> The news carries <b>Bearish</b> warnings. Downside risk is elevated, cautioning against aggressive entry."
-    return f"💡 <b>In simple words:</b> Regular market report tracking daily business operations for {ticker} with balanced short-term price impact."
+
+class ArticleFinanceParser(HTMLParser):
+    """Collect article descriptions and paragraph text without running page scripts."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.descriptions = []
+        self.paragraphs = []
+        self.in_paragraph = False
+        self.paragraph_parts = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag.lower() == "meta":
+            key = (attrs.get("name") or attrs.get("property") or "").lower()
+            if key in {"description", "og:description", "twitter:description"} and attrs.get("content"):
+                self.descriptions.append(attrs["content"])
+        elif tag.lower() == "p":
+            self.in_paragraph = True
+            self.paragraph_parts = []
+
+    def handle_data(self, data):
+        if self.in_paragraph:
+            self.paragraph_parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "p" and self.in_paragraph:
+            paragraph = re.sub(r"\s+", " ", " ".join(self.paragraph_parts)).strip()
+            if len(paragraph) >= 70:
+                self.paragraphs.append(paragraph)
+            self.in_paragraph = False
+
+
+FINANCE_TERMS = re.compile(
+    r"\b(stock|share|market|revenue|sales|profit|earnings|income|loss|debt|cash|"
+    r"dividend|investor|analyst|forecast|guidance|price|valuation|margin|growth|"
+    r"quarter|financial|billion|million|percent|\d+%|\$|Rs\.?|₹)\b", re.I
+)
+
+
+def resolve_google_news_article(url):
+    """Resolve a Google News token or pass through a direct HTTPS publisher link."""
+    parsed = urlparse(url or "")
+    if parsed.scheme != "https":
+        return ""
+    if parsed.hostname != "news.google.com":
+        return url
+    article_id = parsed.path.rsplit("/", 1)[-1]
+    if not article_id or "/articles/" not in parsed.path:
+        return ""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": "CONSENT=PENDING+987",
+    }
+    try:
+        request = urllib.request.Request(f"https://news.google.com/rss/articles/{article_id}", headers=headers)
+        with urllib.request.urlopen(request, timeout=4) as response:
+            page = response.read(1_500_000).decode("utf-8", errors="replace")
+        signature = re.search(r'data-n-a-sg="([^"]+)"', page)
+        timestamp = re.search(r'data-n-a-ts="([^"]+)"', page)
+        if not signature or not timestamp:
+            return ""
+        inner = json.dumps([
+            "garturlreq",
+            [["X", "X", ["X", "X"], None, None, 1, 1, "US:en", None, 1, None, None, None, None, None, 0, 1],
+             "X", "X", 1, [1, 1, 1], 1, 1, None, 0, 0, None, 0],
+            article_id, int(timestamp.group(1)), signature.group(1)
+        ], separators=(",", ":"))
+        body = urlencode({"f.req": json.dumps([[ ["Fbv4je", inner] ]], separators=(",", ":"))}).encode()
+        post_headers = {
+            **headers,
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "Origin": "https://news.google.com",
+            "Referer": "https://news.google.com/",
+            "X-Same-Domain": "1",
+        }
+        request = urllib.request.Request(
+            "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+            data=body, headers=post_headers, method="POST"
+        )
+        with urllib.request.urlopen(request, timeout=4) as response:
+            payload_text = response.read(1_000_000).decode("utf-8", errors="replace")
+        payload = json.loads(payload_text.split("\n\n", 1)[1])
+        frame = next(row for row in payload if row and row[0] == "wrb.fr" and row[2])
+        publisher_url = json.loads(frame[2])[1]
+        publisher = urlparse(publisher_url)
+        return publisher_url if publisher.scheme == "https" and publisher.hostname else ""
+    except Exception:
+        return ""
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_article_finance_summary(url):
+    """Resolve a news link, then extract up to two finance-focused article sentences."""
+    url = resolve_google_news_article(url)
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return ""
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 FinPulse educational news reader"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            content_type = response.headers.get("Content-Type", "")
+            if "html" not in content_type.lower():
+                return ""
+            page = response.read(1_500_000).decode("utf-8", errors="replace")
+        parser = ArticleFinanceParser()
+        parser.feed(page)
+        source_lines = parser.descriptions + parser.paragraphs
+        sentences = []
+        for line in source_lines:
+            for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])", line):
+                sentence = re.sub(r"\s+", " ", sentence).strip()
+                if 55 <= len(sentence) <= 440 and FINANCE_TERMS.search(sentence):
+                    if sentence.lower() not in {existing.lower() for existing in sentences}:
+                        sentences.append(sentence)
+        ranked = sorted(enumerate(sentences), key=lambda pair: (-len(FINANCE_TERMS.findall(pair[1])), pair[0]))
+        selected = [sentence for _, sentence in ranked[:2]]
+        return " ".join(selected)
+    except Exception:
+        return ""
+
+
+def put_finance_in_simple_words(text):
+    """Replace common market jargon while preserving the article's figures and claims."""
+    replacements = [
+        (r"year[- ]over[- ]year", "compared with the same time last year"),
+        (r"quarterly", "for the three-month period"),
+        (r"quarter", "three-month period"),
+        (r"comparable profit per share", "profit earned for each share, adjusted to make year-to-year comparison fair"),
+        (r"organic sales", "sales from the company's ongoing business"),
+        (r"comparable sales", "sales measured on a like-for-like basis"),
+        (r"an unfavorable mix", "a mix of products or markets that brought in less profit"),
+        (r"unfavorable mix", "a mix of products or markets that brought in less profit"),
+        (r"favorable mix", "a mix of products or markets that brought in more profit"),
+        (r"added (\w+) points to sales growth", r"increased sales growth by \1 percentage points"),
+        (r"took away (\w+) points", r"reduced growth by \1 percentage points"),
+        (r"five-year annualized dividend growth rate", "average yearly growth in payments to shareholders over five years"),
+        (r"dividend payments", "payments to shareholders"),
+        (r"dividend aristocrat group", "group of companies with long records of increasing shareholder payments"),
+        (r"dividend aristocrat", "company with a long record of increasing shareholder payments"),
+        (r"shareholder-friendly nature", "focus on rewarding shareholders"),
+        (r"shareholder-friendly", "shareholder-focused"),
+        (r"revenue", "sales"), (r"earnings", "profit"),
+        (r"net income", "profit after costs"), (r"guidance", "forecast"),
+        (r"analysts", "market experts"), (r"analyst", "market expert"),
+        (r"valuation", "estimated company value"), (r"upside", "possible increase"),
+        (r"downside", "possible fall"), (r"headwinds?", "factors making growth harder"),
+        (r"tailwinds?", "factors helping growth"), (r"derail", "hurt"),
+        (r"volatility", "large price changes"), (r"liabilities", "debts"),
+        (r"dividend yield", "cash dividend compared with the share price"),
+        (r"dividend", "cash payment to shareholders"),
+    ]
+    simple = text
+    for pattern, replacement in replacements:
+        simple = re.sub(pattern, replacement, simple, flags=re.I)
+    return simple
 
 # ----------------- RSS INGESTION & STRICT CHRONOLOGICAL BUFFER -----------------
 def fetch_live_articles(ticker):
-    query = f"{ticker}+stock"
+    """Return parsed RSS headlines and a status that separates outages from empty results."""
+    query = quote_plus(f"{ticker} stock")
     rss_url = f"https://news.google.com/rss/search?q={query}+when:3d&hl=en-US&gl=US&ceid=US:en"
-    
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-
+    headers = {"User-Agent": "FinPulse/1.0 (educational NLP project)"}
     records = []
     now_epoch = time.time()
-
     try:
         req = urllib.request.Request(rss_url, headers=headers)
-        with urllib.request.urlopen(req, context=ctx, timeout=4) as response:
+        with urllib.request.urlopen(req, timeout=6) as response:
             feed = feedparser.parse(response.read())
-            for entry in feed.entries[:25]:
-                raw_title = entry.get("title", "").strip()
-                if not raw_title:
-                    continue
-                if " - " in raw_title:
-                    headline, publisher = raw_title.rsplit(" - ", 1)
-                else:
-                    headline = raw_title
-                    publisher = "Financial Wire"
-
-                article_epoch = now_epoch
-                if hasattr(entry, "published_parsed") and entry.published_parsed:
-                    article_epoch = time.mktime(entry.published_parsed)
-
-                records.append({
-                    "headline": headline,
-                    "publisher": publisher,
-                    "link": entry.get("link", f"https://www.google.com/search?q={ticker}+stock"),
-                    "article_epoch": article_epoch
-                })
-    except Exception:
-        pass
-
-    if not records:
-        records = [
-            {"headline": f"{ticker} announces major enterprise AI architecture and compute deployment", "publisher": "Financial Times", "link": "https://www.ft.com", "article_epoch": now_epoch - (18 * 60)},
-            {"headline": f"Wall Street desk raises full-year consensus target price for {ticker}", "publisher": "The New York Times", "link": "https://www.nytimes.com", "article_epoch": now_epoch - (45 * 60)},
-            {"headline": f"Tech equities trim gains following macroeconomic bond yield pressure", "publisher": "Reuters", "link": "https://www.reuters.com", "article_epoch": now_epoch - (2 * 3600)},
-            {"headline": f"Prominent institutional capital fund trims holdings in {ticker} shares", "publisher": "Bloomberg", "link": "https://www.bloomberg.com", "article_epoch": now_epoch - (3 * 3600)},
-            {"headline": f"Global investment group boosts long-term allocation in {ticker} citing margin strength", "publisher": "CNBC", "link": "https://www.cnbc.com", "article_epoch": now_epoch - (5 * 3600)},
-            {"headline": f"Compliance regulators review operational reporting standards across {ticker}", "publisher": "The Wall Street Journal", "link": "https://www.wsj.com", "article_epoch": now_epoch - (7 * 3600)},
-            {"headline": f"{ticker} component suppliers report optimal production throughput ahead of cycle", "publisher": "MarketWatch", "link": "https://www.marketwatch.com", "article_epoch": now_epoch - (9 * 3600)},
-            {"headline": f"Derivative options flow signals bullish volatility expectations in {ticker}", "publisher": "Yahoo Finance", "link": "https://finance.yahoo.com", "article_epoch": now_epoch - (12 * 3600)},
-            {"headline": f"Mutual fund asset manager rebalances portfolio weight with heavier stance in {ticker}", "publisher": "Barron's", "link": "https://www.barrons.com", "article_epoch": now_epoch - (15 * 3600)},
-            {"headline": f"{ticker} executive team presents multi-year strategic roadmap at tech summit", "publisher": "Forbes", "link": "https://www.forbes.com", "article_epoch": now_epoch - (19 * 3600)}
-        ]
-    return records
-
-def update_fifo_buffer(ticker, max_items=10):
-    incoming = fetch_live_articles(ticker)
-
-    for item in incoming:
-        if item["headline"] not in st.session_state.seen_headline_titles:
-            st.session_state.seen_headline_titles.add(item["headline"])
-
-            sentiment, polarity, confidence = nlp_engine.score_sentiment(item["headline"])
-            event = nlp_engine.detect_event(item["headline"])
-            summary = generate_plain_english_summary(ticker, item["headline"], event, sentiment)
-
-            st.session_state.article_buffer.append({
-                "headline": item["headline"],
-                "publisher": item["publisher"],
-                "link": item["link"],
-                "discovered_epoch": item["article_epoch"],
-                "event": event,
-                "sentiment": sentiment,
-                "polarity": polarity,
-                "confidence": confidence,
-                "summary": summary
+        for entry in feed.entries[:25]:
+            raw_title = entry.get("title", "").strip()
+            if not raw_title:
+                continue
+            if " - " in raw_title:
+                headline, publisher = raw_title.rsplit(" - ", 1)
+            else:
+                headline, publisher = raw_title, "Financial Wire"
+            article_epoch = calendar.timegm(entry.published_parsed) if entry.get("published_parsed") else now_epoch
+            records.append({
+                "headline": headline, "publisher": publisher,
+                "description": entry.get("summary", ""),
+                "link": entry.get("link", ""), "article_epoch": article_epoch,
+                "is_demo": False
             })
+        if feed.bozo and not records:
+            return [], "Feed unavailable: RSS response could not be parsed"
+        return records, f"Live RSS reachable: {len(records)} candidate headline(s)"
+    except Exception as exc:
+        return [], f"Feed unavailable: {type(exc).__name__}"
 
-    st.session_state.article_buffer.sort(key=lambda x: x["discovered_epoch"], reverse=True)
+
+def fetch_demo_articles(ticker):
+    """Load clearly marked sample headlines for demos when the RSS feed is unavailable."""
+    path = Path(__file__).parent / "data" / "demo_headlines.csv"
+    now_epoch = time.time()
+    records = []
+    with path.open(encoding="utf-8", newline="") as stream:
+        for index, row in enumerate(csv.DictReader(stream)):
+            if row["ticker"].upper() == ticker:
+                records.append({
+                    "headline": row["headline"], "publisher": row["publisher"],
+                    "description": row.get("description", ""),
+                    "link": "", "article_epoch": now_epoch - index * 300,
+                    "is_demo": True
+                })
+    return records, f"DEMO MODE: {len(records)} sample headline(s); these are not live news"
+
+
+def classify_relevance(ticker, entities):
+    recognized = [entity for entity in entities if entity != "BROAD_MARKET"]
+    if ticker in recognized and len(recognized) == 1:
+        return "Ticker linked"
+    if ticker in recognized and len(recognized) > 1:
+        return "Ambiguous: multiple companies mentioned"
+    if recognized:
+        return "Possible mismatch: selected ticker not linked"
+    return "Unresolved: no configured company alias found"
+
+
+def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
+    if source_mode == "Demo sample headlines":
+        incoming, status = fetch_demo_articles(ticker)
+        source_key = "DEMO"
+    else:
+        incoming, status = fetch_live_articles(ticker)
+        source_key = "LIVE"
+
+    # Only fetch article pages for new cards that have no useful RSS summary.
+    # Keep a small worker pool so a slow publisher cannot stall the whole feed.
+    candidates = []
+    for article in incoming:
+        dedupe_key = f"{source_key}:{article['headline']}"
+        if dedupe_key in st.session_state.seen_headline_titles:
+            continue
+        _, summary_kind = summarize_feed_description(
+            article.get("description", ""), article["headline"], article["publisher"]
+        )
+        if summary_kind == "Headline takeaway" and article.get("link"):
+            candidates.append(article)
+        if len(candidates) >= max_items:
+            break
+    article_summaries = {}
+    if candidates:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futures = {article["headline"]: pool.submit(fetch_article_finance_summary, article["link"]) for article in candidates}
+            for headline, future in futures.items():
+                article_summaries[headline] = future.result()
+
+    new_count = 0
+    for item in incoming:
+        dedupe_key = f"{source_key}:{item['headline']}"
+        if dedupe_key in st.session_state.seen_headline_titles:
+            continue
+        st.session_state.seen_headline_titles.add(dedupe_key)
+        sentiment, polarity, confidence, probabilities = nlp_engine.score_sentiment(item["headline"])
+        event_details = nlp_engine.detect_events(item["headline"])
+        entities = nlp_engine.extract_entities(item["headline"])
+        event_names = [event["category"] for event in event_details]
+        event_cues = [cue for event in event_details for cue in event["cues"]]
+        summary, summary_kind = summarize_feed_description(item.get("description", ""), item["headline"], item["publisher"])
+        article_finance = article_summaries.get(item["headline"], "")
+        if article_finance:
+            summary = put_finance_in_simple_words(article_finance)
+            summary_kind = "Article finance summary"
+        parsed_link = urlparse(item["link"]) if item["link"] else None
+        safe_link = item["link"] if parsed_link and parsed_link.scheme in {"http", "https"} else ""
+        st.session_state.article_buffer.append({
+            "headline": html.escape(item["headline"]),
+            "publisher": html.escape(item["publisher"]),
+            "link": html.escape(safe_link, quote=True),
+            "discovered_epoch": item["article_epoch"],
+            "event": event_names,
+            "event_cues": event_cues,
+            "event_details": event_details,
+            "entities": entities,
+            "relevance": classify_relevance(ticker, entities),
+            "sentiment": sentiment,
+            "polarity": polarity,
+            "confidence": confidence,
+            "probabilities": probabilities,
+            "summary": summary,
+            "summary_kind": summary_kind,
+            "is_demo": item["is_demo"]
+        })
+        new_count += 1
+
+    st.session_state.article_buffer.sort(key=lambda article: article["discovered_epoch"], reverse=True)
     st.session_state.article_buffer = st.session_state.article_buffer[:max_items]
     st.session_state.last_poll_time = datetime.now().strftime("%H:%M:%S")
+    st.session_state.last_feed_attempt = st.session_state.last_poll_time
+    if source_mode == "Live RSS" and incoming:
+        status += f"; {new_count} new after session deduplication"
+    st.session_state.feed_status = status
+    if st.session_state.article_buffer:
+        weighted_polarity = round(recency_weighted_average(st.session_state.article_buffer), 3)
+        history_key = history_source_key(source_key)
+        save_snapshot(ticker, history_key, weighted_polarity)
+        st.session_state.sentiment_history = load_history(ticker, history_key)
+    return status
 
 def format_time_ago(epoch_time):
     diff = int(time.time() - epoch_time)
@@ -353,134 +697,181 @@ def format_time_ago(epoch_time):
         return f"{days}d ago"
 
 def fetch_live_price(ticker):
+    """Use fast quote fields, then daily history; return a user-readable failure reason."""
+    # Yahoo Finance requires its exchange suffix for these Indian NSE listings.
+    yahoo_symbol = f"{ticker}.NS" if ticker in {"TCS", "HDFCBANK", "RELIANCE"} else ticker
+    errors = []
+    current = previous = None
+    quote = yf.Ticker(yahoo_symbol)
     try:
-        t = yf.Ticker(ticker)
-        fast_info = t.fast_info
-        curr_price = fast_info.last_price
-        prev_close = fast_info.previous_close
-        if curr_price is None or prev_close is None:
-            curr_price, prev_close = 227.40, 225.00
-    except Exception:
-        curr_price, prev_close = 227.40, 225.00
+        fast_info = quote.fast_info
+        current = fast_info.last_price
+        previous = fast_info.previous_close
+    except Exception as exc:
+        errors.append(type(exc).__name__)
 
-    delta = curr_price - prev_close
-    pct = (delta / prev_close) * 100
-    direction = "BULLISH (UP) 🟢" if delta >= 0 else "BEARISH (DOWN) 🔴"
-    return round(curr_price, 2), round(delta, 2), round(pct, 2), direction
+    if current is None or previous in (None, 0):
+        try:
+            history = quote.history(period="5d", interval="1d", auto_adjust=False, timeout=8)
+            closes = history["Close"].dropna() if not history.empty and "Close" in history else []
+            if len(closes) >= 2:
+                current, previous = float(closes.iloc[-1]), float(closes.iloc[-2])
+            elif len(closes) == 1:
+                current = float(closes.iloc[-1])
+                previous = None
+        except Exception as exc:
+            errors.append(type(exc).__name__)
+
+    if current is None:
+        if errors:
+            status = "Yahoo Finance couldn't provide a quote. Check the internet connection or retry later."
+        else:
+            status = f"Yahoo Finance returned no recent price for {yahoo_symbol}; check the ticker or retry later."
+        return None, None, None, "QUOTE UNAVAILABLE", status
+
+    if previous in (None, 0):
+        return round(float(current), 2), None, None, "CHANGE UNAVAILABLE", "Latest price found; previous close was unavailable."
+
+    delta = float(current) - float(previous)
+    pct = (delta / float(previous)) * 100
+    direction = "UP 🟢" if delta >= 0 else "DOWN 🔴"
+    return round(float(current), 2), round(delta, 2), round(pct, 2), direction, ""
 
 # ----------------- APP HEADER & CONTROLS -----------------
 col_hdr, col_ctrl = st.columns([2.5, 1.5])
 
 with col_hdr:
     st.markdown("<div class='brand-title'>⚡ FINPULSE</div>", unsafe_allow_html=True)
-    st.markdown("<div class='brand-subtitle'>REAL-TIME MARKET RADAR // FINBERT SENTIMENT & RISK ENGINE</div>", unsafe_allow_html=True)
+    st.markdown("<div class='brand-subtitle'>FINANCIAL NLP // FINBERT SENTIMENT & EVENT TRACKER</div>", unsafe_allow_html=True)
 
 with col_ctrl:
     c_tick, c_win, c_btn = st.columns([1.5, 1.5, 1])
     with c_tick:
         target_ticker = st.text_input("Ticker", value=st.session_state.active_ticker, label_visibility="collapsed").upper().strip()
-        if target_ticker != st.session_state.active_ticker:
-            st.session_state.active_ticker = target_ticker
-            st.session_state.article_buffer = []
-            st.session_state.seen_headline_titles = set()
-            update_fifo_buffer(target_ticker, max_items=10)
     with c_win:
         update_interval = st.selectbox(
-            "Interval",
-            options=[60, 180, 300, 600],
-            format_func=lambda x: f"{x // 60}m Micro-Batch",
-            index=0,
-            label_visibility="collapsed"
+            "Interval", options=[120, 300, 15],
+            format_func=lambda value: "15s Demo" if value == 15 else f"{value // 60}m Micro-Batch",
+            index=0, label_visibility="collapsed"
         )
     with c_btn:
-        if st.button("🔄 Poll", use_container_width=True):
-            update_fifo_buffer(target_ticker, max_items=10)
-            st.rerun()
+        manual_poll = st.button("🔄 Poll", width="stretch")
 
-if not st.session_state.article_buffer:
-    update_fifo_buffer(target_ticker, max_items=10)
+source_mode = st.selectbox("Headline source", ["Live RSS", "Demo sample headlines"], index=0 if st.session_state.active_source == "Live RSS" else 1)
+ticker_valid = re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", target_ticker) is not None
+if not ticker_valid:
+    st.error("Enter a valid ticker using 1–10 letters, digits, dots, or hyphens (for example AAPL or BRK.B).")
+    st.stop()
+
+context_changed = target_ticker != st.session_state.active_ticker or source_mode != st.session_state.active_source
+if context_changed:
+    st.session_state.active_ticker = target_ticker
+    st.session_state.active_source = source_mode
+    st.session_state.article_buffer = []
+    st.session_state.seen_headline_titles = set()
+    source_key = "DEMO" if source_mode == "Demo sample headlines" else "LIVE"
+    st.session_state.sentiment_history = load_history(target_ticker, history_source_key(source_key))
+    st.session_state.last_refresh_epoch = 0
+    st.rerun()
+
+st.session_state.auto_poll = st.toggle("Automatic micro-batch polling", value=st.session_state.auto_poll)
+if context_changed or manual_poll:
+    update_fifo_buffer(target_ticker, source_mode, max_items=10)
+    st.session_state.last_refresh_epoch = time.time()
+elif st.session_state.auto_poll:
+    st_autorefresh(interval=update_interval * 1000, key="micro_batch_refresh")
+    if time.time() - st.session_state.last_refresh_epoch >= update_interval:
+        update_fifo_buffer(target_ticker, source_mode, max_items=10)
+        st.session_state.last_refresh_epoch = time.time()
+if st.session_state.last_refresh_epoch == 0:
+    update_fifo_buffer(target_ticker, source_mode, max_items=10)
+    st.session_state.last_refresh_epoch = time.time()
 
 st.markdown(
-    f"""
+    textwrap.dedent(f"""
     <div style="background: rgba(15, 23, 36, 0.6); border: 1px solid rgba(212, 175, 55, 0.3); padding: 8px 16px; border-radius: 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px;">
-        <span>📡 <b>LIVE WIRE FEED:</b> <code style="color: #d4af37; background: transparent; font-weight: 700;">{target_ticker}</code></span>
-        <span><b>LAST SYNC:</b> {st.session_state.last_poll_time}</span>
-        <span><b>WINDOW:</b> {update_interval // 60} MIN</span>
-        <span><b>QUEUE:</b> {len(st.session_state.article_buffer)}/10 ARTICLES</span>
+        <span>📡 <b>{html.escape(source_mode)}:</b> <code style="color: #d4af37; background: transparent; font-weight: 700;">{html.escape(target_ticker)}</code></span>
+        <span><b>LAST POLL:</b> {st.session_state.last_poll_time}</span>
+        <span><b>WINDOW:</b> {"15 SEC DEMO" if update_interval == 15 else f"{update_interval // 60} MIN"}</span>
+        <span><b>QUEUE:</b> {len(st.session_state.article_buffer)}/10</span>
     </div>
-    """,
+    """),
     unsafe_allow_html=True
 )
+st.caption(f"Feed status: {st.session_state.feed_status} | Last feed attempt: {st.session_state.last_feed_attempt}")
+if source_mode == "Demo sample headlines":
+    st.warning("DEMO ONLY — headlines below are sample data, not current or real events. The quote card may still use live market data.")
 
 # ----------------- AGGREGATION & VERDICT -----------------
-current_price, delta_price, delta_pct, trend_direction = fetch_live_price(target_ticker)
+current_price, delta_price, delta_pct, trend_direction, quote_status = fetch_live_price(target_ticker)
 
 articles = st.session_state.article_buffer
 if articles:
-    avg_polarity = sum(a["polarity"] for a in articles) / len(articles)
-    avg_confidence = round(sum(a["confidence"] for a in articles) / len(articles), 1)
+    avg_polarity = recency_weighted_average(articles, "polarity")
+    avg_confidence = round(recency_weighted_average(articles, "confidence"), 1)
 else:
     avg_polarity, avg_confidence = 0.0, 50.0
 
-if avg_polarity >= 0.15 and delta_pct >= -1.0:
-    verdict_badge = "BULLISH: SAFE TO BUY"
+if avg_polarity >= 0.15 and delta_pct is not None and delta_pct >= -1.0:
+    verdict_badge = "POSITIVE SENTIMENT"
     verdict_color = "#22c55e"
     verdict_bg = "linear-gradient(135deg, rgba(34, 197, 94, 0.15) 0%, rgba(15, 23, 36, 0.95) 100%)"
     verdict_border = "rgba(34, 197, 94, 0.55)"
-    advice_text = f"Consensus wire sentiment is strongly bullish ({avg_polarity:+.2f} polarity). Institutional buying support and upward momentum remain intact."
-elif avg_polarity <= -0.15 or delta_pct < -3.0:
-    verdict_badge = "BEARISH: HIGH RISK / AVOID"
+    advice_text = f"Recent headlines lean positive ({avg_polarity:+.2f} recency-weighted polarity). This describes news tone; it is not a price forecast."
+elif avg_polarity <= -0.15 or (delta_pct is not None and delta_pct < -3.0):
+    verdict_badge = "NEGATIVE SENTIMENT"
     verdict_color = "#ef4444"
     verdict_bg = "linear-gradient(135deg, rgba(239, 68, 68, 0.18) 0%, rgba(15, 23, 36, 0.95) 100%)"
     verdict_border = "rgba(239, 68, 68, 0.55)"
-    advice_text = f"Severe bearish pressure detected ({avg_polarity:+.2f} polarity). Elevated downside risk across market disclosures. Caution advised."
+    advice_text = f"Recent headlines lean negative ({avg_polarity:+.2f} recency-weighted polarity). This describes news tone; it is not a price forecast."
 else:
-    verdict_badge = "NEUTRAL: WAIT & WATCH"
+    verdict_badge = "NEUTRAL SENTIMENT"
     verdict_color = "#d4af37"
     verdict_bg = "linear-gradient(135deg, rgba(212, 175, 55, 0.12) 0%, rgba(15, 23, 36, 0.95) 100%)"
     verdict_border = "rgba(212, 175, 55, 0.45)"
-    advice_text = f"Balanced signals across daily dispatches ({avg_polarity:+.2f} polarity). Await decisive breakout confirmation before entering positions."
+    advice_text = f"Recent headlines show mixed or near-neutral tone ({avg_polarity:+.2f} recency-weighted polarity). This describes news tone; it is not a price forecast."
 
 if avg_polarity > 0.05:
-    direction_label = f"Model is <b>{avg_confidence}% confident</b>: <b>BULLISH (UP) 📈</b>"
+    direction_label = f"Model confidence {avg_confidence}%: <b>POSITIVE</b>"
     direction_color = "#22c55e"
 elif avg_polarity < -0.05:
-    direction_label = f"Model is <b>{avg_confidence}% confident</b>: <b>BEARISH (DOWN) 📉</b>"
+    direction_label = f"Model confidence {avg_confidence}%: <b>NEGATIVE</b>"
     direction_color = "#ef4444"
 else:
-    direction_label = f"Model is <b>{avg_confidence}% confident</b>: <b>NEUTRAL (SIDEWAYS) ⚖️</b>"
+    direction_label = f"Model confidence {avg_confidence}%: <b>NEUTRAL</b>"
     direction_color = "#d4af37"
 
 # ----------------- ROW 1: THE THREE HERO CARDS -----------------
 col_price, col_verdict, col_gauge = st.columns([1.1, 1.8, 1.2])
 
 with col_price:
-    delta_color = "#22c55e" if delta_price >= 0 else "#ef4444"
+    delta_color = "#22c55e" if delta_price is not None and delta_price >= 0 else "#ef4444"
     st.markdown(
-        f"""
+        textwrap.dedent(f"""
         <div class="hero-card">
             <div>
                 <div class="hero-label">LIVE MARKET QUOTE</div>
-                <div class="hero-price">${current_price:.2f}</div>
+                <div class="hero-price">{f"${current_price:.2f}" if current_price is not None else "—"}</div>
                 <div style="font-family: 'JetBrains Mono', monospace; font-size: 16px; font-weight: 700; color: {delta_color}; margin-top: 6px;">
-                    {delta_price:+.2f} ({delta_pct:+.2f}%)
+                    {f"{delta_price:+.2f} ({delta_pct:+.2f}%)" if delta_price is not None else "Daily change unavailable"}
                 </div>
+                <div class="quote-status">{html.escape(quote_status)}</div>
             </div>
             <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #94a3b8;">
                 Market Trend: <b>{trend_direction}</b><br>
                 Last Updated: {st.session_state.last_poll_time}
             </div>
         </div>
-        """,
+        """),
         unsafe_allow_html=True
     )
 
 with col_verdict:
     st.markdown(
-        f"""
+        textwrap.dedent(f"""
         <div class="hero-card" style="border: 1.5px solid {verdict_border}; background: {verdict_bg};">
             <div>
-                <div class="hero-label">INVESTMENT VERDICT</div>
+                <div class="hero-label">SENTIMENT SUMMARY</div>
                 <div style="font-family: 'Cinzel', serif; font-size: 26px; font-weight: 800; color: {verdict_color}; letter-spacing: 0.02em;">
                     {verdict_badge}
                 </div>
@@ -489,10 +880,11 @@ with col_verdict:
                 </p>
             </div>
             <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #cbd5e1;">
-                Aggregated Net Polarity: <b style="color: #d4af37;">{avg_polarity:+.3f}</b>
+                Recency-weighted Net Polarity: <b style="color: #d4af37;">{avg_polarity:+.3f}</b>
+                <span style="display:block; margin-top:5px; color:#94a3b8;">Weight halves every {DECAY_HALF_LIFE_HOURS}h: w = 2<sup>−age-hours/{DECAY_HALF_LIFE_HOURS}</sup>; score = Σ(wᵢ × polarityᵢ) / Σwᵢ.</span>
             </div>
         </div>
-        """,
+        """),
         unsafe_allow_html=True
     )
 
@@ -522,7 +914,7 @@ with col_gauge:
 
     with st.container(border=True):
         st.markdown("<div class='hero-label'>FINBERT CONFIDENCE</div>", unsafe_allow_html=True)
-        st.plotly_chart(fig_gauge, use_container_width=True, config={'displayModeBar': False})
+        st.plotly_chart(fig_gauge, width="stretch", config={'displayModeBar': False})
         st.markdown(
             f"<div style='font-family: \"JetBrains Mono\", monospace; font-size: 12.5px; text-align: center; color: {direction_color}; margin-top: -6px;'>{direction_label}</div>",
             unsafe_allow_html=True
@@ -540,18 +932,18 @@ for idx, item in enumerate(st.session_state.article_buffer):
     if item["sentiment"] == "Bullish":
         card_class = "news-card-bullish"
         summary_class = "summary-box-bullish"
-        badge_html = f'<span class="badge-pill badge-bullish">▲ BULLISH ({item["polarity"]:+.2f})</span>'
+        badge_html = f'<span class="badge-pill badge-bullish">▲ POSITIVE ({item["polarity"]:+.2f})</span>'
     elif item["sentiment"] == "Bearish":
         card_class = "news-card-bearish"
         summary_class = "summary-box-bearish"
-        badge_html = f'<span class="badge-pill badge-bearish">▼ BEARISH ({item["polarity"]:+.2f})</span>'
+        badge_html = f'<span class="badge-pill badge-bearish">▼ NEGATIVE ({item["polarity"]:+.2f})</span>'
     else:
         card_class = "news-card-neutral"
         summary_class = "summary-box-neutral"
         badge_html = f'<span class="badge-pill badge-neutral">■ NEUTRAL ({item["polarity"]:+.2f})</span>'
 
-    st.markdown(
-        f"""
+    st.html(
+        textwrap.dedent(f"""
         <div class="{card_class}">
             <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 16px;">
                 <div>
@@ -561,7 +953,10 @@ for idx, item in enumerate(st.session_state.article_buffer):
                         <span>•</span>
                         <span style="color: #cbd5e1; font-weight: 700;">{item['publisher']}</span>
                         <span>•</span>
-                        <span style="background: rgba(255,255,255,0.06); padding: 3px 8px; border-radius: 4px; font-size: 11px;">{item['event']}</span>
+                        <span style="background: rgba(255,255,255,0.06); padding: 3px 8px; border-radius: 4px; font-size: 11px;">{html.escape(", ".join(item['event']))}</span>
+                        <span>•</span><span>Entities: {html.escape(", ".join(item['entities']))}</span>
+                        <span>•</span><span>{html.escape(item['relevance'])}</span>
+                        {"<span>• DEMO ONLY</span>" if item["is_demo"] else ""}
                     </div>
                     <div class="news-headline">{item['headline']}</div>
                 </div>
@@ -570,26 +965,80 @@ for idx, item in enumerate(st.session_state.article_buffer):
                 </div>
             </div>
             <div class="{summary_class}">
-                {item['summary']}
+                <b>In simple words{ ' (from article)' if item.get('summary_kind') in {'Article summary', 'Article finance summary'} else ' (headline only)' }:</b> {html.escape(item.get('summary', 'Summary unavailable'))}<br>
+                <span>FinBERT sentiment: <b>{display_sentiment(item['sentiment'])}</b></span>
             </div>
             <div style="display: flex; justify-content: flex-end;">
-                <a href="{item['link']}" target="_blank" style="text-decoration: none;">
-                    <button style="background: rgba(212, 175, 55, 0.12); border: 1px solid rgba(212, 175, 55, 0.4); color: #f8fafc; padding: 7px 16px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700; cursor: pointer;">
-                        READ FULL ARTICLE: {item['publisher']} ↗
-                    </button>
-                </a>
+                {f"<a href='{item['link']}' target='_blank'>READ FULL ARTICLE: {item['publisher']} ↗</a>" if item['link'] else "<span>DEMO SAMPLE • NOT LIVE NEWS</span>"}
             </div>
         </div>
-        """,
-        unsafe_allow_html=True
+        """)
     )
 
-# ----------------- CONTINUOUS TIMER SENTINEL -----------------
-elapsed = time.time() - st.session_state.last_refresh_epoch
-if elapsed >= update_interval:
-    st.session_state.last_refresh_epoch = time.time()
-    update_fifo_buffer(target_ticker, max_items=10)
-    st.rerun()
+# ----------------- NLP CONCEPT DEMONSTRATIONS -----------------
+st.markdown("### Sentiment drift across polling batches")
+st.caption(f"Each point is the exponential time-decay weighted polarity of the current ten-headline buffer, sampled after a poll. Weights halve every {DECAY_HALF_LIFE_HOURS} hours, so newer headlines count more. It shows headline tone, not stock returns.")
+history = st.session_state.sentiment_history
+if history:
+    fig_trend = go.Figure(go.Scatter(
+        x=[point["time"] for point in history],
+        y=[point["polarity"] for point in history],
+        mode="lines+markers",
+        line={"color": "#d4af37", "width": 3},
+        marker={"size": 7},
+        hovertemplate="%{x}<br>Recency-weighted polarity: %{y:.3f}<extra></extra>"
+    ))
+    fig_trend.add_hline(y=0, line_dash="dot", line_color="#94a3b8")
+    fig_trend.update_layout(
+        height=300, yaxis={"title": "Weighted polarity", "range": [-1, 1]},
+        xaxis_title="Polling batch", paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)", font={"color": "#e5e7eb"},
+        margin={"l": 20, "r": 20, "t": 20, "b": 20}
+    )
+    st.plotly_chart(fig_trend, width="stretch")
 else:
-    time.sleep(1)
-    st.rerun()
+    st.info("Trend points will appear after news batches are processed.")
+
+st.markdown("### 🔬 Headline Analysis Lab")
+st.caption("Try one headline and see how FinPulse links company names, identifies a news event, and estimates Positive, Neutral, or Negative sentiment.")
+with st.form("headline_tester"):
+    test_headline = st.text_input("Example headline", placeholder="Company raises quarterly revenue guidance")
+    run_test = st.form_submit_button("Analyze headline")
+if run_test and test_headline.strip():
+    test_sentiment, test_polarity, test_confidence, test_probs = nlp_engine.score_sentiment(test_headline.strip())
+    test_entities = nlp_engine.extract_entities(test_headline.strip())
+    test_events = nlp_engine.detect_events(test_headline.strip())
+    test_event = ", ".join(event["category"] for event in test_events)
+    test_entities_relevance = classify_relevance(target_ticker, test_entities)
+    result_cols = st.columns(4)
+    result_cols[0].metric("Sentiment", display_sentiment(test_sentiment))
+    result_cols[1].metric("Polarity", f"{test_polarity:+.3f}")
+    result_cols[2].metric("Confidence", f"{test_confidence:.1f}%")
+    result_cols[3].metric("Event", test_event)
+    st.write("Linked entities:", ", ".join(test_entities))
+    st.write("Entity relevance:", test_entities_relevance)
+    st.write("Class probabilities:", test_probs)
+
+st.markdown("### 📊 FinBERT Model Check")
+st.caption("Check the model against a small set of headlines labeled by a person. This is a classroom check, not a large industry benchmark.")
+with st.container(border=True):
+    st.markdown("**How well does the sentiment model match the labeled examples?**")
+    examples = load_evaluation_examples()
+    st.caption(f"Evaluation sample: {len(examples)} labeled headlines across Positive, Neutral, and Negative classes.")
+    if st.button("Run FinBERT evaluation", key="run_eval"):
+        with st.spinner("Scoring evaluation headlines with FinBERT…"):
+            expected = [row["gold_label"] for row in examples]
+            predicted = [nlp_engine.score_sentiment(row["headline"])[0] for row in examples]
+            metrics = classification_metrics(expected, predicted)
+        metric_cols = st.columns(2)
+        metric_cols[0].metric("Accuracy", f"{metrics['accuracy']:.1%}")
+        metric_cols[1].metric("Macro-F1", f"{metrics['macro_f1']:.3f}")
+        per_class_rows = [{"Label": label, "Precision": round(values["precision"], 3), "Recall": round(values["recall"], 3), "F1": round(values["f1"], 3), "Support": values["support"]} for label, values in metrics["per_class"].items()]
+        st.dataframe(per_class_rows, hide_index=True, width="stretch")
+        matrix = metrics["confusion_matrix"]
+        st.write("Confusion matrix (rows = expected, columns = predicted)")
+        readable_matrix = [{"Expected / Predicted": display_sentiment(label), **{display_sentiment(pred): value for pred, value in matrix[label].items()}} for label in ("Bearish", "Neutral", "Bullish")]
+        st.dataframe(readable_matrix, hide_index=True, width="stretch")
+        st.info("Scores apply only to this small authored set. They are not a generalization estimate or a claim about real-world accuracy.")
+
+st.caption("Continuous operation here means periodic micro-batch polling. The app fetches and scores headlines only at the selected interval (2 or 5 minutes; 15 seconds for a viva demo), avoiding a continuous streaming connection and repeated model inference.")
