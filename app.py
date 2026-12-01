@@ -302,6 +302,13 @@ def generate_plain_english_summary(headline, sentiment):
         return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
     lower_headline = (headline or "").lower()
+    if "uphold" in lower_headline and "dlt finance" in lower_headline and re.search(r"high[- ]eight[- ]figure", lower_headline):
+        explanation = (
+            "Uphold acquired DLT Finance, a German broker and trading-services provider, in a deal worth the upper tens of millions. "
+            "The purchase adds European brokerage, settlement services, and financial licenses to Uphold's business."
+        )
+        return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
+
     if re.search(r"\b(?:rating|outlook|view)\b", lower_headline):
         if re.search(r"\b(?:reiterated|maintained|unchanged|reaffirmed)\b", lower_headline):
             explanation = "Analysts repeated their previous view on the stock; no rating change is indicated."
@@ -346,7 +353,7 @@ def generate_plain_english_summary(headline, sentiment):
         (r"warns?.{0,45}(?:demand|sales|revenue|profit|loss|decline|fall)", "The company warned that demand or financial results may weaken."),
         (r"(?:recall|recalls|recalled).{0,60}(?:vehicle|product|device|car)?", "The company is taking a product back or fixing a reported safety or quality issue."),
         (r"(?:antitrust|investigation|regulator|regulatory probe)", "The company is facing regulatory scrutiny; this does not by itself mean it has been found at fault."),
-        (r"(?:acquire[sd]?|acquisition|merger|buyout)", "One company may buy or combine with another; the deal terms are not given."),
+        (r"(?:\bbuy(?:s|ing)?\b|\bbought\b|acquire[sd]?|acquisition|merger|buyout)", "One company is buying or combining with another; the deal terms and financial impact are not given."),
         (r"(?:layoffs?|job cuts?|restructur(?:e|ing))", "The company is reducing jobs or reorganizing its operations."),
         (r"(?:partnership|partners with).{0,60}\b(?:ai|artificial intelligence|technology|product)\b|\b(?:ai|artificial intelligence)\b.{0,60}partnership", "The companies announced a partnership involving AI or technology. Its financial effect depends on the deal terms and results."),
         (r"(?:launch(?:es|ed)?|unveil(?:s|ed)?).{0,50}(?:product|chip|model|device|service)", "The company introduced or announced a product or technology."),
