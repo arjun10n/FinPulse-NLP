@@ -253,13 +253,13 @@ def recency_weighted_average(articles, value_key="polarity", now=None):
 
 if "article_buffer" not in st.session_state:
     st.session_state.article_buffer = []
-if st.session_state.get("session_schema") != 14:
+if st.session_state.get("session_schema") != 15:
     st.session_state.article_buffer = []
     st.session_state.seen_headline_titles = set()
     st.session_state.sentiment_history = load_history(
         st.session_state.get("active_ticker", "AAPL"), history_source_key("LIVE")
     )
-    st.session_state.session_schema = 14
+    st.session_state.session_schema = 15
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
@@ -653,7 +653,10 @@ def fetch_live_articles(ticker):
         req = urllib.request.Request(rss_url, headers=headers)
         with urllib.request.urlopen(req, timeout=6) as response:
             feed = feedparser.parse(response.read())
-        for entry in feed.entries[:25]:
+        # Google News commonly returns more than 25 results. Keep the full
+        # recent batch available so unreadable publisher pages do not leave a
+        # short queue when later linked articles are extractable.
+        for entry in feed.entries[:100]:
             raw_title = entry.get("title", "").strip()
             if not raw_title:
                 continue
@@ -670,6 +673,7 @@ def fetch_live_articles(ticker):
                 "link": entry.get("link", ""), "article_epoch": article_epoch,
                 "is_demo": False
             })
+        records.sort(key=lambda article: article["article_epoch"], reverse=True)
         if feed.bozo and not records:
             return [], "Feed unavailable: RSS response could not be parsed"
         return records, f"Live RSS reachable: {len(records)} candidate headline(s)"
@@ -713,72 +717,77 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
         incoming, status = fetch_live_articles(ticker)
         source_key = "LIVE"
 
-    # Try the full RSS batch so blocked publishers near the top do not prevent
-    # later readable articles from reaching the ten-card display.
+    # Scan the full RSS batch in small concurrent groups. This lets the queue
+    # skip publisher pages that block extraction and continue until it has ten
+    # cards backed by financial details from their linked articles.
     candidates = []
+    candidate_titles = set()
     for article in incoming:
         dedupe_key = f"{source_key}:{article['headline']}"
-        if dedupe_key in st.session_state.seen_headline_titles:
+        if dedupe_key in st.session_state.seen_headline_titles or article["headline"] in candidate_titles:
             continue
         if article.get("link"):
             candidates.append(article)
-        if len(candidates) >= 25:
-            break
-    article_summaries = {}
-    if candidates:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {
-                article["headline"]: pool.submit(fetch_article_finance_summary, article["link"], article["headline"])
-                for article in candidates
-            }
-            for headline, future in futures.items():
-                article_summaries[headline] = future.result()
+            candidate_titles.add(article["headline"])
 
     new_count = 0
-    for item in incoming:
-        dedupe_key = f"{source_key}:{item['headline']}"
-        if dedupe_key in st.session_state.seen_headline_titles:
-            continue
-        st.session_state.seen_headline_titles.add(dedupe_key)
-        article_finance = article_summaries.get(item["headline"], "")
-        if article_finance:
-            # Some extractors include a repeated page title as the first clause.
-            # Drop that duplicate so the card starts with the article's facts.
-            article_finance = re.sub(
-                rf"^\s*{re.escape(item['headline'])}\s*[:—–-]?\s*",
-                "",
-                article_finance,
-                count=1,
-                flags=re.IGNORECASE,
-            )
-        if not article_finance.strip():
-            continue
-        summary = article_finance.strip()
-        sentiment, polarity, confidence, probabilities = nlp_engine.score_sentiment(item["headline"])
-        event_details = nlp_engine.detect_events(item["headline"])
-        entities = nlp_engine.extract_entities(item["headline"])
-        event_names = [event["category"] for event in event_details]
-        event_cues = [cue for event in event_details for cue in event["cues"]]
-        parsed_link = urlparse(item["link"]) if item["link"] else None
-        safe_link = item["link"] if parsed_link and parsed_link.scheme in {"http", "https"} else ""
-        st.session_state.article_buffer.append({
-            "headline": html.escape(item["headline"]),
-            "publisher": html.escape(item["publisher"]),
-            "link": html.escape(safe_link, quote=True),
-            "discovered_epoch": item["article_epoch"],
-            "event": event_names,
-            "event_cues": event_cues,
-            "event_details": event_details,
-            "entities": entities,
-            "relevance": classify_relevance(ticker, entities),
-            "sentiment": sentiment,
-            "polarity": polarity,
-            "confidence": confidence,
-            "probabilities": probabilities,
-            "summary": summary,
-            "is_demo": item["is_demo"]
-        })
-        new_count += 1
+    for batch_start in range(0, len(candidates), 12):
+        batch = candidates[batch_start:batch_start + 12]
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futures = [
+                pool.submit(fetch_article_finance_summary, item["link"], item["headline"])
+                for item in batch
+            ]
+            summaries = [future.result() for future in futures]
+
+        for item, article_finance in zip(batch, summaries):
+            if article_finance:
+                # Some extractors include a repeated page title as the first clause.
+                # Drop that duplicate so the card starts with the article's facts.
+                article_finance = re.sub(
+                    rf"^\s*{re.escape(item['headline'])}\s*[:—–-]?\s*",
+                    "",
+                    article_finance,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+            if not article_finance.strip():
+                continue
+
+            dedupe_key = f"{source_key}:{item['headline']}"
+            st.session_state.seen_headline_titles.add(dedupe_key)
+            sentiment, polarity, confidence, probabilities = nlp_engine.score_sentiment(item["headline"])
+            event_details = nlp_engine.detect_events(item["headline"])
+            entities = nlp_engine.extract_entities(item["headline"])
+            event_names = [event["category"] for event in event_details]
+            event_cues = [cue for event in event_details for cue in event["cues"]]
+            parsed_link = urlparse(item["link"]) if item["link"] else None
+            safe_link = item["link"] if parsed_link and parsed_link.scheme in {"http", "https"} else ""
+            st.session_state.article_buffer.append({
+                "headline": html.escape(item["headline"]),
+                "publisher": html.escape(item["publisher"]),
+                "link": html.escape(safe_link, quote=True),
+                "discovered_epoch": item["article_epoch"],
+                "event": event_names,
+                "event_cues": event_cues,
+                "event_details": event_details,
+                "entities": entities,
+                "relevance": classify_relevance(ticker, entities),
+                "sentiment": sentiment,
+                "polarity": polarity,
+                "confidence": confidence,
+                "probabilities": probabilities,
+                "summary": article_finance.strip(),
+                "is_demo": item["is_demo"]
+            })
+            new_count += 1
+
+        st.session_state.article_buffer.sort(key=lambda article: article["discovered_epoch"], reverse=True)
+        st.session_state.article_buffer = st.session_state.article_buffer[:max_items]
+        # On first load, keep scanning until all ten slots are filled. On a
+        # later poll, one new article is enough to refresh the newest-first feed.
+        if len(st.session_state.article_buffer) >= max_items:
+            break
 
     st.session_state.article_buffer.sort(key=lambda article: article["discovered_epoch"], reverse=True)
     st.session_state.article_buffer = st.session_state.article_buffer[:max_items]
