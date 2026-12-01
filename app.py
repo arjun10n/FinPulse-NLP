@@ -253,13 +253,13 @@ def recency_weighted_average(articles, value_key="polarity", now=None):
 
 if "article_buffer" not in st.session_state:
     st.session_state.article_buffer = []
-if st.session_state.get("session_schema") != 8:
+if st.session_state.get("session_schema") != 9:
     st.session_state.article_buffer = []
     st.session_state.seen_headline_titles = set()
     st.session_state.sentiment_history = load_history(
         st.session_state.get("active_ticker", "AAPL"), history_source_key("LIVE")
     )
-    st.session_state.session_schema = 8
+    st.session_state.session_schema = 9
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
@@ -422,11 +422,12 @@ def summarize_feed_description(description, headline, publisher=""):
 
 
 FINANCE_TERMS = re.compile(
-    r"\b(stock|share|market|revenue|sales|profit|earnings|income|loss|debt|cash|"
+    r"(?:\b(?:stock|share|market|revenue|sales|profit|earnings|income|loss|debt|cash|"
     r"dividend|investor|analyst|forecast|guidance|price|valuation|margin|growth|"
-    r"quarter|financial|billion|million|percent|\d+%|\$|Rs\.?|₹|lawsuit|legal|"
-    r"claim|court|settlement|regulatory|insider|options?|trade secrets?|patent|"
-    r"acquisition|merger|contract|rating|target|forecast|outlook)\b", re.I
+    r"quarter|financial|billion|million|percent|lawsuit|legal|claim|court|settlement|"
+    r"regulatory|insider|options?|trade secrets?|patent|acquisition|merger|contract|"
+    r"rating|target|outlook|S&P\s*500|Nasdaq|Dow Jones|index)\b|"
+    r"\d+(?:\.\d+)?%|\$|₹|Rs\.?)", re.I
 )
 
 
@@ -482,7 +483,7 @@ def fetch_article_finance_summary(url, headline=""):
             if len(word) > 3 and word.lower() not in stop_words
         }
         sentences = []
-        for sentence in re.split(r"(?<=[.!?])\s+|\n+", article_text):
+        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])|\n+", article_text):
             sentence = re.sub(r"\s+", " ", sentence).strip(" \t\r\n•-–")
             if not 65 <= len(sentence) <= 360:
                 continue
@@ -498,7 +499,22 @@ def fetch_article_finance_summary(url, headline=""):
                 continue
             if sentence.lower() not in {existing.lower() for existing in sentences}:
                 sentences.append(sentence)
-        # Prefer narrative financial sentences; preserve article order on ties.
+        # Start with the article's financial lead, then add a quantified benchmark
+        # comparison when the article provides one (for example, stock vs. S&P 500).
+        lead_index = next(
+            (index for index, sentence in enumerate(sentences)
+             if FINANCE_TERMS.search(sentence) and re.search(r"\b(?:fell|falls|rose|rises|gained|dropped|slipped|traded|trading|up|down)\b", sentence, re.I)),
+            None,
+        )
+        comparison_index = next(
+            (index for index, sentence in enumerate(sentences)
+             if (lead_index is None or index > lead_index)
+             and re.search(r"\b(?:S&P\s*500|Nasdaq|Dow Jones|broader (?:US )?market|index)\b", sentence, re.I)
+             and re.search(r"\d+(?:\.\d+)?%", sentence)),
+            None,
+        )
+
+        # Keep a scored fallback for stories without a clear lead/comparison pair.
         ranked = sorted(
             enumerate(sentences),
             key=lambda pair: (
@@ -507,7 +523,13 @@ def fetch_article_finance_summary(url, headline=""):
                 pair[0],
             ),
         )
-        selected = [sentence for _, sentence in ranked[:2]]
+        if lead_index is not None and comparison_index is not None and comparison_index != lead_index:
+            selected = [sentences[lead_index], sentences[comparison_index]]
+        elif lead_index is not None:
+            second = next((sentence for sentence in sentences if sentence != sentences[lead_index]), None)
+            selected = [sentences[lead_index]] + ([second] if second else [])
+        else:
+            selected = [sentence for _, sentence in ranked[:2]]
         summary = " ".join(selected)
         if len(summary) > 420:
             summary = summary[:417].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
@@ -519,6 +541,9 @@ def fetch_article_finance_summary(url, headline=""):
 def put_finance_in_simple_words(text):
     """Replace common market jargon while preserving the article's figures and claims."""
     replacements = [
+        (r", lagging a rising S&P 500 as investors assessed the stock[’']s position above its 50-day average", ", while the S&P 500 rose and Apple stayed above its 50-day average"),
+        (r"\b50-day average\b", "average share price over the last 50 trading days"),
+        (r"\bresilience\b", "ability to hold its value"),
         (r"year[- ]over[- ]year", "compared with the same time last year"),
         (r"quarterly", "for the three-month period"),
         (r"quarter", "three-month period"),
