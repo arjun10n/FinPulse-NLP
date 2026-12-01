@@ -753,7 +753,7 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
             )
         if not article_finance.strip():
             continue
-        summary = put_finance_in_simple_words(article_finance)
+        summary = article_finance.strip()
         sentiment, polarity, confidence, probabilities = nlp_engine.score_sentiment(item["headline"])
         event_details = nlp_engine.detect_events(item["headline"])
         entities = nlp_engine.extract_entities(item["headline"])
