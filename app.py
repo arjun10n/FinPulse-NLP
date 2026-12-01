@@ -253,13 +253,13 @@ def recency_weighted_average(articles, value_key="polarity", now=None):
 
 if "article_buffer" not in st.session_state:
     st.session_state.article_buffer = []
-if st.session_state.get("session_schema") != 13:
+if st.session_state.get("session_schema") != 14:
     st.session_state.article_buffer = []
     st.session_state.seen_headline_titles = set()
     st.session_state.sentiment_history = load_history(
         st.session_state.get("active_ticker", "AAPL"), history_source_key("LIVE")
     )
-    st.session_state.session_schema = 13
+    st.session_state.session_schema = 14
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
@@ -713,8 +713,8 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
         incoming, status = fetch_live_articles(ticker)
         source_key = "LIVE"
 
-    # Prefer publisher article text whenever a new linked headline is available.
-    # A bounded worker pool keeps inaccessible or slow publishers from serializing the feed.
+    # Try the full RSS batch so blocked publishers near the top do not prevent
+    # later readable articles from reaching the ten-card display.
     candidates = []
     for article in incoming:
         dedupe_key = f"{source_key}:{article['headline']}"
@@ -722,11 +722,11 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
             continue
         if article.get("link"):
             candidates.append(article)
-        if len(candidates) >= max_items:
+        if len(candidates) >= 25:
             break
     article_summaries = {}
     if candidates:
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
             futures = {
                 article["headline"]: pool.submit(fetch_article_finance_summary, article["link"], article["headline"])
                 for article in candidates
@@ -740,11 +740,6 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
         if dedupe_key in st.session_state.seen_headline_titles:
             continue
         st.session_state.seen_headline_titles.add(dedupe_key)
-        sentiment, polarity, confidence, probabilities = nlp_engine.score_sentiment(item["headline"])
-        event_details = nlp_engine.detect_events(item["headline"])
-        entities = nlp_engine.extract_entities(item["headline"])
-        event_names = [event["category"] for event in event_details]
-        event_cues = [cue for event in event_details for cue in event["cues"]]
         article_finance = article_summaries.get(item["headline"], "")
         if article_finance:
             # Some extractors include a repeated page title as the first clause.
@@ -756,11 +751,14 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
                 count=1,
                 flags=re.IGNORECASE,
             )
-            summary = put_finance_in_simple_words(article_finance)
-        else:
-            # Do not substitute an RSS description or headline paraphrase when
-            # the linked article has no extractable, relevant finance details.
-            summary = ""
+        if not article_finance.strip():
+            continue
+        summary = put_finance_in_simple_words(article_finance)
+        sentiment, polarity, confidence, probabilities = nlp_engine.score_sentiment(item["headline"])
+        event_details = nlp_engine.detect_events(item["headline"])
+        entities = nlp_engine.extract_entities(item["headline"])
+        event_names = [event["category"] for event in event_details]
+        event_cues = [cue for event in event_details for cue in event["cues"]]
         parsed_link = urlparse(item["link"]) if item["link"] else None
         safe_link = item["link"] if parsed_link and parsed_link.scheme in {"http", "https"} else ""
         st.session_state.article_buffer.append({
@@ -1042,7 +1040,7 @@ st.markdown("<div style='height: 24px;'></div>", unsafe_allow_html=True)
 
 # ----------------- ROW 2: TOP 10 RECENT NEWS FEED -----------------
 st.markdown("<h3 style='font-family: \"Cinzel\", serif; font-size: 22px; font-weight: 800; color: #d4af37;'>📰 LIVE MARKET WIRE // TOP 10 HEADLINES</h3>", unsafe_allow_html=True)
-st.markdown("<p style='font-family: \"JetBrains Mono\", monospace; font-size: 12px; color: #94a3b8; margin-top: -8px; margin-bottom: 22px;'>Chronological FIFO feed (Newest at #1). Evaluated via FinBERT sequence classification with plain-English takeaways.</p>", unsafe_allow_html=True)
+st.markdown("<p style='font-family: \"JetBrains Mono\", monospace; font-size: 12px; color: #94a3b8; margin-top: -8px; margin-bottom: 22px;'>Newest first. Cards appear only when financial details are extracted from the linked article.</p>", unsafe_allow_html=True)
 
 for idx, item in enumerate(st.session_state.article_buffer):
     rel_time = format_time_ago(item["discovered_epoch"])
