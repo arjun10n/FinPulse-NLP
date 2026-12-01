@@ -253,13 +253,13 @@ def recency_weighted_average(articles, value_key="polarity", now=None):
 
 if "article_buffer" not in st.session_state:
     st.session_state.article_buffer = []
-if st.session_state.get("session_schema") != 11:
+if st.session_state.get("session_schema") != 12:
     st.session_state.article_buffer = []
     st.session_state.seen_headline_titles = set()
     st.session_state.sentiment_history = load_history(
         st.session_state.get("active_ticker", "AAPL"), history_source_key("LIVE")
     )
-    st.session_state.session_schema = 11
+    st.session_state.session_schema = 12
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
@@ -726,7 +726,6 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
         entities = nlp_engine.extract_entities(item["headline"])
         event_names = [event["category"] for event in event_details]
         event_cues = [cue for event in event_details for cue in event["cues"]]
-        summary, summary_kind = summarize_feed_description(item.get("description", ""), item["headline"], item["publisher"])
         article_finance = article_summaries.get(item["headline"], "")
         if article_finance:
             # Some extractors include a repeated page title as the first clause.
@@ -739,9 +738,10 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
                 flags=re.IGNORECASE,
             )
             summary = put_finance_in_simple_words(article_finance)
-            summary_kind = "Article finance summary"
-        elif summary_kind == "Article summary":
-            summary = put_finance_in_simple_words(summary)
+        else:
+            # Do not substitute an RSS description or headline paraphrase when
+            # the linked article has no extractable, relevant finance details.
+            summary = ""
         parsed_link = urlparse(item["link"]) if item["link"] else None
         safe_link = item["link"] if parsed_link and parsed_link.scheme in {"http", "https"} else ""
         st.session_state.article_buffer.append({
@@ -759,7 +759,6 @@ def update_fifo_buffer(ticker, source_mode="Live RSS", max_items=10):
             "confidence": confidence,
             "probabilities": probabilities,
             "summary": summary,
-            "summary_kind": summary_kind,
             "is_demo": item["is_demo"]
         })
         new_count += 1
@@ -1064,9 +1063,7 @@ for idx, item in enumerate(st.session_state.article_buffer):
                     {badge_html}
                 </div>
             </div>
-            <div class="{summary_class}">
-                <b>In simple words:</b> {html.escape(item.get('summary', 'Summary unavailable'))}<br>
-            </div>
+            {f'<div class="{summary_class}"><b>Article finance details:</b> {html.escape(item["summary"])}</div>' if item.get("summary") else ""}
             <div style="display: flex; justify-content: flex-end;">
                 {f"<a href='{item['link']}' target='_blank'>READ FULL ARTICLE: {item['publisher']} ↗</a>" if item['link'] else "<span>DEMO SAMPLE • NOT LIVE NEWS</span>"}
             </div>
