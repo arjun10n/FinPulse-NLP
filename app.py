@@ -253,13 +253,13 @@ def recency_weighted_average(articles, value_key="polarity", now=None):
 
 if "article_buffer" not in st.session_state:
     st.session_state.article_buffer = []
-if st.session_state.get("session_schema") != 12:
+if st.session_state.get("session_schema") != 13:
     st.session_state.article_buffer = []
     st.session_state.seen_headline_titles = set()
     st.session_state.sentiment_history = load_history(
         st.session_state.get("active_ticker", "AAPL"), history_source_key("LIVE")
     )
-    st.session_state.session_schema = 12
+    st.session_state.session_schema = 13
 if "seen_headline_titles" not in st.session_state:
     st.session_state.seen_headline_titles = set()
 if "last_poll_time" not in st.session_state:
@@ -490,7 +490,22 @@ def fetch_article_finance_summary(url, headline=""):
     if parsed.scheme != "https" or not parsed.hostname:
         return ""
     try:
-        page = fetch_article_page(url, config=ARTICLE_FETCH_CONFIG)
+        # Trafilatura's default downloader is blocked by some publishers even
+        # when the public article is readable. Fetch with a clear app UA first,
+        # then pass the HTML to Trafilatura for main-article extraction.
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "FinPulse/1.0 (educational financial news project)",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            page_bytes = response.read(1_500_001)
+        page = page_bytes[:1_500_000].decode("utf-8", errors="replace") if page_bytes else ""
+        if not page:
+            page = fetch_article_page(url, config=ARTICLE_FETCH_CONFIG)
         if not page:
             return ""
         article_text = extract_article_text(
@@ -516,6 +531,9 @@ def fetch_article_finance_summary(url, headline=""):
             word.lower() for word in re.findall(r"[A-Za-z][A-Za-z0-9]+", headline)
             if len(word) > 3 and word.lower() not in stop_words
         }
+        # Publisher copy often expands the TSMC abbreviation in article text.
+        if "tsmc" in headline_terms:
+            headline_terms.update({"taiwan", "semiconductor", "manufacturing"})
         sentences = []
         # Keep finance details only from paragraphs that mention a meaningful
         # entity/topic in the title. This prevents an unrelated finance paragraph
@@ -588,8 +606,9 @@ def put_finance_in_simple_words(text):
         (r"\b50-day average\b", "average share price over the last 50 trading days"),
         (r"\bresilience\b", "ability to hold its value"),
         (r"year[- ]over[- ]year", "compared with the same time last year"),
-        (r"quarterly", "for the three-month period"),
-        (r"quarter", "three-month period"),
+        (r"\b(first|second|third|fourth)-quarter\b", r"\1 quarter"),
+        (r"\bcurrent quarter\b", "current three-month period"),
+        (r"quarterly", "every three months"),
         (r"comparable profit per share", "profit earned for each share, adjusted to make year-to-year comparison fair"),
         (r"organic sales", "sales from the company's ongoing business"),
         (r"comparable sales", "sales measured on a like-for-like basis"),
