@@ -353,7 +353,7 @@ def generate_plain_english_summary(headline, sentiment):
         (r"warns?.{0,45}(?:demand|sales|revenue|profit|loss|decline|fall)", "The company warned that demand or financial results may weaken."),
         (r"(?:recall|recalls|recalled).{0,60}(?:vehicle|product|device|car)?", "The company is taking a product back or fixing a reported safety or quality issue."),
         (r"(?:antitrust|investigation|regulator|regulatory probe)", "The company is facing regulatory scrutiny; this does not by itself mean it has been found at fault."),
-        (r"(?:\bbuy(?:s|ing)?\b|\bbought\b|acquire[sd]?|acquisition|merger|buyout)", "One company is buying or combining with another; the deal terms and financial impact are not given."),
+        (r"\b(?:buys|buying|bought|acquire|acquires|acquired|acquisition|merger|buyout)\b", "One company is buying or combining with another; the deal terms and financial impact are not given."),
         (r"(?:layoffs?|job cuts?|restructur(?:e|ing))", "The company is reducing jobs or reorganizing its operations."),
         (r"(?:partnership|partners with).{0,60}\b(?:ai|artificial intelligence|technology|product)\b|\b(?:ai|artificial intelligence)\b.{0,60}partnership", "The companies announced a partnership involving AI or technology. Its financial effect depends on the deal terms and results."),
         (r"(?:launch(?:es|ed)?|unveil(?:s|ed)?).{0,50}(?:product|chip|model|device|service)", "The company introduced or announced a product or technology."),
