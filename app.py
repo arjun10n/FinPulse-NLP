@@ -297,34 +297,34 @@ def generate_plain_english_summary(headline, sentiment):
             f"This is an options-contract listing for {ticker}, not a report about company results. "
             f"It shows a {kind} option expiring in {month} {year} with a ${strike} exercise price. "
             f"A {kind} option gives its buyer the choice to {action} at that price before expiry; "
-            "the headline does not tell us whether the contract is a good investment."
+            "the available details do not show whether the contract is a good investment."
         )
         return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
     lower_headline = (headline or "").lower()
     if re.search(r"\b(?:rating|outlook|view)\b", lower_headline):
         if re.search(r"\b(?:reiterated|maintained|unchanged|reaffirmed)\b", lower_headline):
-            explanation = "The analyst firm repeated its previous rating or view on the stock. The headline does not say that the rating changed."
+            explanation = "Analysts repeated their previous view on the stock; no rating change is indicated."
         elif re.search(r"\b(?:downgraded|downgrade|lowered its rating)\b", lower_headline):
             explanation = "The analyst firm lowered its rating on the stock. This is the firm's opinion, not a guarantee of how the share price will move."
         elif re.search(r"\b(?:upgraded|upgrade|raised its rating)\b", lower_headline):
             explanation = "The analyst firm raised its rating on the stock. This is the firm's opinion, not a guarantee of future performance."
         else:
-            explanation = "The headline reports an analyst rating or outlook, but does not give enough detail to explain the firm's reasoning."
+            explanation = "This is an analyst rating or outlook; details explaining the firm's reasoning are unavailable."
         return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
     legal_cue = re.search(r"\b(?:dispute|lawsuit|sued|suing|legal|antitrust|probe|investigation)\b", lower_headline)
     price_cue = re.search(r"\b(?:edges? lower|fell|falls|dropped|drops|slips|plunges|declines)\b", lower_headline)
     if legal_cue and price_cue:
-        explanation = "The headline says shares moved lower and mentions a legal dispute. It does not establish that the dispute caused the price move or determine the legal outcome."
+        explanation = "Shares moved lower alongside news of a legal dispute. The available information does not establish a cause or the legal outcome."
         return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
     if legal_cue:
-        explanation = "The headline reports a legal or regulatory dispute. It does not establish that the claims are proven or say what the final financial effect will be."
+        explanation = "A legal or regulatory dispute is underway. The claims are not necessarily proven, and its financial effect is unknown."
         return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
     dip = re.search(r"\b(\d+(?:\.\d+)?)\s*%\s+(?:off|below)\s+(?:its\s+)?(?:recent\s+)?high\b", lower_headline)
     if dip and re.search(r"\bbuy the dip\b", lower_headline):
-        explanation = f"The headline says the stock is about {dip.group(1)}% below a recent high, and the writer thinks the lower price may be a buying opportunity. That is the writer's opinion, not a promise of recovery."
+        explanation = f"The stock is about {dip.group(1)}% below a recent high. Some investors may see the lower price as a buying opportunity, but recovery is not guaranteed."
         return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
     rules = [
@@ -336,9 +336,9 @@ def generate_plain_english_summary(headline, sentiment):
         (r"(?:boosts?|increases?|raises?) (?:its )?(?:stake|position|holding)|(?:stake|position|holding).{0,25}(?:increased|raised)", "An investor increased its holding, which usually means it bought more shares."),
         (r"(?:shares?|stock) (?:purchased|bought|acquired) by|(?:bought|purchased) shares?", "An investor bought shares in the company."),
         (r"(?:shares?|stock) sold by", "An investor sold shares in the company."),
-        (r"(?:stock|share) price down|shares? (?:fell|dropped|declined)|(?:stock|shares?) edges? lower", "The headline reports that the share price moved lower; it does not explain the full cause."),
-        (r"\b(?:nifty|sensex|index|shares?|stocks?).{0,45}\b(?:falls?|fell|drops?|dropped|declines?|slid|slides)\b", "The headline says the named stock market or shares fell."),
-        (r"\b(?:nifty|sensex|index|shares?|stocks?).{0,45}\b(?:jumps?|jumped|surges?|surged|rallies|rallied|soars?|soared)\b", "The headline says the named stock market or shares rose."),
+        (r"(?:stock|share) price down|shares? (?:fell|dropped|declined)|(?:stock|shares?) edges? lower", "The share price moved lower; the reason is unclear from the available information."),
+        (r"\b(?:nifty|sensex|index|shares?|stocks?).{0,45}\b(?:falls?|fell|drops?|dropped|declines?|slid|slides)\b", "The named stock market or shares fell."),
+        (r"\b(?:nifty|sensex|index|shares?|stocks?).{0,45}\b(?:jumps?|jumped|surges?|surged|rallies|rallied|soars?|soared)\b", "The named stock market or shares rose."),
         (r"(?:raises?|raised).{0,35}(?:guidance|forecast|outlook)", "The company raised its forecast for future results."),
         (r"(?:cuts?|cut).{0,30}(?:guidance|forecast|outlook|revenue|profit)", "The company lowered its forecast or expectation for results."),
         (r"(?:revenue|sales|profit|earnings).{0,35}(?:grew|growth|rose|increased|higher|beat)", "The company reported stronger sales or financial results."),
@@ -346,9 +346,9 @@ def generate_plain_english_summary(headline, sentiment):
         (r"warns?.{0,45}(?:demand|sales|revenue|profit|loss|decline|fall)", "The company warned that demand or financial results may weaken."),
         (r"(?:recall|recalls|recalled).{0,60}(?:vehicle|product|device|car)?", "The company is taking a product back or fixing a reported safety or quality issue."),
         (r"(?:antitrust|investigation|regulator|regulatory probe)", "The company is facing regulatory scrutiny; this does not by itself mean it has been found at fault."),
-        (r"(?:acquire[sd]?|acquisition|merger|buyout)", "The headline describes a deal in which one company may buy or combine with another."),
+        (r"(?:acquire[sd]?|acquisition|merger|buyout)", "One company may buy or combine with another; the deal terms are not given."),
         (r"(?:layoffs?|job cuts?|restructur(?:e|ing))", "The company is reducing jobs or reorganizing its operations."),
-        (r"(?:partnership|partners with).{0,60}\b(?:ai|artificial intelligence|technology|product)\b|\b(?:ai|artificial intelligence)\b.{0,60}partnership", "The headline reports a business partnership involving AI or technology, but does not give enough detail about the deal terms or financial impact."),
+        (r"(?:partnership|partners with).{0,60}\b(?:ai|artificial intelligence|technology|product)\b|\b(?:ai|artificial intelligence)\b.{0,60}partnership", "The companies announced a partnership involving AI or technology. Its financial effect depends on the deal terms and results."),
         (r"(?:launch(?:es|ed)?|unveil(?:s|ed)?).{0,50}(?:product|chip|model|device|service)", "The company introduced or announced a product or technology."),
         (r"(?:allots?|allotted).{0,50}shares?.{0,40}(?:esop|employee stock)", "The company is giving shares to employees through its employee stock plan."),
         (r"(?:office|registered office).{0,40}(?:address change|changes address|new address)", "The company has changed the address of one of its offices."),
@@ -356,12 +356,12 @@ def generate_plain_english_summary(headline, sentiment):
         (r"share price target|price target.{0,25}(?:rs|\$|\d)", "An analyst has published a price level they think the share could reach; it is an estimate, not a promise."),
         (r"white marubozu", "The article points to a chart pattern that usually shows strong buying during that trading period."),
         (r"top traded by value|banks lead activity", "The article says banking shares were among the most actively traded by total value."),
-        (r"(?:unchanged|leaves? rates? unchanged)", "The headline says the figure or policy stayed the same."),
-        (r"routine.{0,40}(?:update|announcement|appointment)", "The headline describes a routine update or announcement."),
+        (r"(?:unchanged|leaves? rates? unchanged)", "The figure or policy stayed the same."),
+        (r"routine.{0,40}(?:update|announcement|appointment)", "This appears to be a routine company update or appointment."),
     ]
     explanation = next(
         (text for pattern, text in rules if re.search(pattern, headline, re.IGNORECASE)),
-        "The headline reports a company or market update, but does not give enough detail to explain exactly what changed or why. The linked article may provide more context."
+        "This is a company or market update, but the available details do not show exactly what changed or why. The linked article may provide more context."
     )
     return f"💡 <b>Headline takeaway:</b> {html.escape(explanation)}"
 
@@ -411,8 +411,6 @@ def summarize_feed_description(description, headline, publisher=""):
     takeaway = generate_plain_english_summary(headline, "Neutral")
     takeaway = html.unescape(re.sub(r"<[^>]+>", " ", takeaway))
     takeaway = re.sub(r"^\s*💡\s*Headline takeaway:\s*", "", takeaway)
-    if takeaway.startswith("This headline reports:"):
-        return f"The feed did not include the full article text. {takeaway}", "Headline takeaway"
     return takeaway, "Headline takeaway"
 
 
@@ -810,7 +808,6 @@ st.markdown(
     <div style="background: rgba(15, 23, 36, 0.6); border: 1px solid rgba(212, 175, 55, 0.3); padding: 8px 16px; border-radius: 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px;">
         <span>📡 <b>{html.escape(source_mode)}:</b> <code style="color: #d4af37; background: transparent; font-weight: 700;">{html.escape(target_ticker)}</code></span>
         <span><b>LAST POLL:</b> {st.session_state.last_poll_time}</span>
-        <span><b>NEWS WINDOW:</b> LAST {NEWS_WINDOW_HOURS}H (IST)</span>
         <span><b>POLL:</b> {"15 SEC DEMO" if update_interval == 15 else f"{update_interval // 60} MIN"}</span>
         <span><b>QUEUE:</b> {len(st.session_state.article_buffer)}/10</span>
     </div>
